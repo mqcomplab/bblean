@@ -2365,8 +2365,9 @@ def _build_idx(
         str,
         Option(
             "--search-routing-method",
-            help="Coarse cluster representatives used to route queries:"
-            " coarse-cluster-medoid|coarse-cluster-centroid",
+            help="How queries are routed to coarse clusters:"
+            " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<size>"
+            " (e.g. coarse-summary-32)",
         ),
     ] = "coarse-cluster-medoid",
     verbose: Annotated[

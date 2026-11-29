@@ -459,7 +459,9 @@ def build_index_dir(
         sorted_sizes = np.diff(coarse_offsets)[size_order]
         coarse_offsets = np.concatenate([[0], np.cumsum(sorted_sizes)]).astype(np.int64)
     ordered_fps_path = idx_dir / "global-cluster-fps-packed.npy"
-    _write_coarse_cluster_ordered_fps(fps, coarse_idxs, coarse_offsets, ordered_fps_path)
+    _write_coarse_cluster_ordered_fps(
+        fps, coarse_idxs, coarse_offsets, ordered_fps_path
+    )
     if summary_size is None:
         coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
         coarse_cluster_centrals = np.vstack(
@@ -481,8 +483,14 @@ def build_index_dir(
         )
     np.save(idx_dir / "global-cluster-offsets.npy", coarse_offsets)
     np.save(idx_dir / "global-cluster-idxs.npy", coarse_idxs)
+    routing_info: dict[str, tp.Any] = {"search_routing_method": search_routing_method}
+    if summary_size is not None:
+        routing_info["summary_build_params"] = {
+            "sample_size_factor": _SUMMARY_SAMPLE_SIZE_FACTOR,
+            "num_passes": _SUMMARY_NUM_PASSES,
+        }
     with open(idx_dir / "search-routing-method.json", mode="wt", encoding="utf-8") as f:
-        json.dump({"search_routing_method": search_routing_method}, f)
+        json.dump(routing_info, f)
 
 
 class IVFIndex:
@@ -495,14 +503,41 @@ class IVFIndex:
     Fingerprints are stored **reordered** so each coarse cluster is a contiguous block
     (``coarse_cluster_offsets``), ``original_fp_idxs`` maps them back to their
     original indices.
+
+    ``routing_kwargs`` are only supported by 'coarse-summary-<size>' routing:
+    ``margin_std_devs_num`` (default 2.0, must be >= 0) is the margin added to the
+    expected intersection of each summary, in standard deviations, and
+    ``extra_margin_weight`` (default 0.75, must be >= 0) weighs an extra margin that
+    grows with the summary size.
     """
 
-    def __init__(self, idx_dir: Path) -> None:
+    def __init__(
+        self, idx_dir: Path, routing_kwargs: dict[str, tp.Any] | None = None
+    ) -> None:
         idx_dir = Path(idx_dir)
         routing_path = idx_dir / "search-routing-method.json"
         with open(routing_path, mode="rt", encoding="utf-8") as f:
             search_routing_method = json.load(f)["search_routing_method"]
         summary_size = _summary_size_from_routing_method(search_routing_method)
+        if summary_size is None and routing_kwargs:
+            raise ValueError(
+                f"routing_kwargs are not supported by '{search_routing_method}'"
+            )
+        self._routing_kwargs = None
+        if summary_size is not None:
+            self._routing_kwargs = _DEFAULT_SUMMARY_ROUTING_KWARGS.copy()
+            routing_kwargs = routing_kwargs or {}
+            unknown_keys = set(routing_kwargs) - set(self._routing_kwargs)
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown routing_kwargs for '{search_routing_method}':"
+                    f" {', '.join(sorted(unknown_keys))}, supported:"
+                    f" {', '.join(self._routing_kwargs)}"
+                )
+            self._routing_kwargs.update(routing_kwargs)
+            for key, value in self._routing_kwargs.items():
+                if value < 0:
+                    raise ValueError(f"{key} must be >= 0, got {value}")
         self._search_routing_method = search_routing_method
         self._centrals_packed = None
         self._summary_offsets = None
@@ -559,14 +594,20 @@ class IVFIndex:
         assert self._summary_sizes is not None
         assert self._summary_mean_popcounts is not None
         assert self._summary_offsets is not None
+        assert self._routing_kwargs is not None
         query_on_bits = np.flatnonzero(np.unpackbits(query_fp_packed))
         query_popcount = len(query_on_bits)
         freqs = self._summary_bit_freqs[query_on_bits].astype(np.float32) / 255
         intersection_mean = freqs.sum(axis=0, dtype=np.float64)
         intersection_var = (freqs * (1 - freqs)).sum(axis=0, dtype=np.float64)
+        # sqrt(2 ln n) approximates the expected max of n standard normal samples, the
+        # 2 is part of that approximation
         log_term = np.sqrt(2 * np.log(np.maximum(self._summary_sizes, 1)))
+        margin_std_devs_num = self._routing_kwargs["margin_std_devs_num"]
+        extra_margin_weight = self._routing_kwargs["extra_margin_weight"]
+        margin = margin_std_devs_num + extra_margin_weight * log_term
         intersection = np.minimum(
-            intersection_mean + (2 + 0.75 * log_term) * np.sqrt(intersection_var),
+            intersection_mean + margin * np.sqrt(intersection_var),
             query_popcount,
         )
         union = query_popcount + self._summary_mean_popcounts - intersection
