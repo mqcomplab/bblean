@@ -38,7 +38,7 @@
   <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
 <link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
 
-    <script src="../../_static/documentation_options.js?v=4afecf4f"></script>
+    <script src="../../_static/documentation_options.js?v=fdbf175a"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../../_static/design-tabs.js?v=fcb327ea"></script>
@@ -443,6 +443,11 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">numpy.typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">NDArray</span><span class="p">,</span> <span class="n">DTypeLike</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean._memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">_mmap_file_and_madvise_sequential</span><span class="p">,</span> <span class="n">_ArrayMemPagesManager</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">bblean._cpp_tree</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_CppTree</span><span class="p">,</span>
+    <span class="n">_cpp_tree_supports_input</span><span class="p">,</span>
+    <span class="n">_cpp_tree_supports</span><span class="p">,</span>
+<span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean.merges</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">MergeAcceptFunction</span><span class="p">,</span>
     <span class="n">_get_merge_accept_fn</span><span class="p">,</span>
@@ -1151,6 +1156,14 @@
         <span class="k">return</span> <span class="n">assignments</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_new_tree</span><span class="p">(</span>
+    <span class="n">n_features</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">params</span><span class="p">:</span> <span class="n">_FitParams</span><span class="p">,</span> <span class="n">cpp_supports_input</span><span class="p">:</span> <span class="nb">bool</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">_PyTree</span> <span class="o">|</span> <span class="n">_CppTree</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">cpp_supports_input</span> <span class="ow">and</span> <span class="n">_cpp_tree_supports</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">n_features</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">_CppTree</span><span class="p">(</span><span class="n">n_features</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">_PyTree</span><span class="p">(</span><span class="n">params</span><span class="o">.</span><span class="n">branching_factor</span><span class="p">,</span> <span class="n">n_features</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="BitBirch">
 <a class="viewcode-back" href="../../_api_autogen/bblean.bitbirch.html#bblean.bitbirch.BitBirch">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">BitBirch</span><span class="p">:</span>
@@ -1247,7 +1260,7 @@
                 <span class="bp">self</span><span class="o">.</span><span class="n">_merge_accept_fn</span> <span class="o">=</span> <span class="n">_get_merge_accept_fn</span><span class="p">(</span><span class="n">merge_criterion</span><span class="p">,</span> <span class="n">tolerance</span><span class="p">)</span>
 
         <span class="c1"># Tree state</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span><span class="p">:</span> <span class="n">_PyTree</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span><span class="p">:</span> <span class="n">_PyTree</span> <span class="o">|</span> <span class="n">_CppTree</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="c1"># TODO: Type correctly</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_global_clustering_centroid_labels</span><span class="p">:</span> <span class="n">NDArray</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_n_global_clusters</span> <span class="o">=</span> <span class="mi">0</span>
@@ -1282,7 +1295,7 @@
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
 
     <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">_fitted_tree</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">_PyTree</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_fitted_tree</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">_PyTree</span> <span class="o">|</span> <span class="n">_CppTree</span><span class="p">:</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"The model has not been fitted yet."</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span>
@@ -1384,7 +1397,11 @@
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Internal nodes were released, call reset() before fit()"</span><span class="p">)</span>
         <span class="n">params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_fit_params</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="o">=</span> <span class="n">_PyTree</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">branching_factor</span><span class="p">,</span> <span class="n">n_features</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="o">=</span> <span class="n">_new_tree</span><span class="p">(</span>
+                <span class="n">n_features</span><span class="p">,</span>
+                <span class="n">params</span><span class="p">,</span>
+                <span class="n">_cpp_tree_supports_input</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="n">input_is_packed</span><span class="p">),</span>
+            <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span><span class="o">.</span><span class="n">fit</span><span class="p">(</span>
             <span class="n">X</span><span class="p">,</span>
             <span class="n">n_features</span><span class="p">,</span>
@@ -1439,7 +1456,7 @@
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Internal nodes were released, call reset() before fit()"</span><span class="p">)</span>
         <span class="n">params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_fit_params</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="o">=</span> <span class="n">_PyTree</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">branching_factor</span><span class="p">,</span> <span class="n">n_features</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span> <span class="o">=</span> <span class="n">_new_tree</span><span class="p">(</span><span class="n">n_features</span><span class="p">,</span> <span class="n">params</span><span class="p">,</span> <span class="n">cpp_supports_input</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span><span class="o">.</span><span class="n">fit_buffers</span><span class="p">(</span>
             <span class="n">X</span><span class="p">,</span>
             <span class="n">n_features</span><span class="p">,</span>
@@ -1941,9 +1958,18 @@
         <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
         <span class="n">_old_limit</span> <span class="o">=</span> <span class="n">sys</span><span class="o">.</span><span class="n">getrecursionlimit</span><span class="p">()</span>
         <span class="n">sys</span><span class="o">.</span><span class="n">setrecursionlimit</span><span class="p">(</span><span class="mi">1_000_000_000</span><span class="p">)</span>
-        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-            <span class="n">tree</span> <span class="o">=</span> <span class="n">pickle</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
-        <span class="n">sys</span><span class="o">.</span><span class="n">setrecursionlimit</span><span class="p">(</span><span class="n">_old_limit</span><span class="p">)</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+                <span class="n">tree</span> <span class="o">=</span> <span class="n">pickle</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">ModuleNotFoundError</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">e</span><span class="o">.</span><span class="n">name</span> <span class="o">!=</span> <span class="s2">"bblean._cpp_bitbirch"</span><span class="p">:</span>
+                <span class="k">raise</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2"> was saved with the C++ BitBirch tree, which needs the C++"</span>
+                <span class="s2">" extensions of bblean, but they are not installed"</span>
+            <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">e</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="n">sys</span><span class="o">.</span><span class="n">setrecursionlimit</span><span class="p">(</span><span class="n">_old_limit</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">tree</span><span class="p">,</span> <span class="bp">cls</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Path does not contain a bitbirch object"</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">tree</span>

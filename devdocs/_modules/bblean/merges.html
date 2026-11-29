@@ -38,7 +38,7 @@
   <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
 <link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
 
-    <script src="../../_static/documentation_options.js?v=4afecf4f"></script>
+    <script src="../../_static/documentation_options.js?v=fdbf175a"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../../_static/design-tabs.js?v=fcb327ea"></script>
@@ -848,6 +848,46 @@
 
 <span class="k">class</span><span class="w"> </span><span class="nc">_FastNeverMerge</span><span class="p">(</span><span class="n">_FastMerge</span><span class="p">,</span> <span class="n">NeverMerge</span><span class="p">):</span>
     <span class="k">pass</span>
+
+
+<span class="c1"># Exact classes only: subclasses may override check_merge or the hooks</span>
+<span class="n">_CPP_MERGES</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span>
+        <span class="n">_FastDiameterMerge</span><span class="p">,</span>
+        <span class="n">DiameterMerge</span><span class="p">,</span>
+        <span class="n">_FastRadiusMerge</span><span class="p">,</span>
+        <span class="n">RadiusMerge</span><span class="p">,</span>
+        <span class="n">_FastToleranceDiameterMerge</span><span class="p">,</span>
+        <span class="n">ToleranceDiameterMerge</span><span class="p">,</span>
+        <span class="n">_FastFlexibleToleranceDiameterMerge</span><span class="p">,</span>
+        <span class="n">FlexibleToleranceDiameterMerge</span><span class="p">,</span>
+        <span class="n">_FastToleranceRadiusMerge</span><span class="p">,</span>
+        <span class="n">ToleranceRadiusMerge</span><span class="p">,</span>
+        <span class="n">_FastToleranceLegacyMerge</span><span class="p">,</span>
+        <span class="n">ToleranceLegacyMerge</span><span class="p">,</span>
+        <span class="n">_FastNeverMerge</span><span class="p">,</span>
+        <span class="n">NeverMerge</span><span class="p">,</span>
+    <span class="p">}</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_cpp_merge_params</span><span class="p">(</span>
+    <span class="n">merge_accept_fn</span><span class="p">:</span> <span class="n">MergeAcceptFunction</span><span class="p">,</span> <span class="n">threshold</span><span class="p">:</span> <span class="nb">float</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Parameters of a criterion for the C++ BitBirch tree</span>
+
+<span class="sd">    The name, threshold, tolerance, decay and offset of the criterion, or None if the</span>
+<span class="sd">    C++ tree does not implement it.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">merge_accept_fn</span><span class="p">)</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_CPP_MERGES</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="n">merge_accept_fn</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+        <span class="nb">float</span><span class="p">(</span><span class="n">threshold</span><span class="p">),</span>
+        <span class="nb">float</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">merge_accept_fn</span><span class="p">,</span> <span class="s2">"tolerance"</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">)),</span>
+        <span class="nb">float</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">merge_accept_fn</span><span class="p">,</span> <span class="s2">"decay"</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">)),</span>
+        <span class="nb">float</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">merge_accept_fn</span><span class="p">,</span> <span class="s2">"offset"</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">)),</span>
+    <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_get_merge_accept_fn</span><span class="p">(</span>
