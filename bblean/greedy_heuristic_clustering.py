@@ -28,14 +28,13 @@ so large fine clusters should be split beforehand (``split_large_clusters=True``
 """
 
 import math
-import typing as tp
 
 import numpy as np
 from numpy.typing import NDArray
 
 from bblean.similarity import jt_sim_packed
 
-__all__ = ["greedy_heuristic_clustering"]
+__all__ = ["compact_greedy_heuristic_clustering"]
 
 
 def _select_fine_cluster_seeds(
@@ -65,24 +64,28 @@ def _select_fine_cluster_seeds(
 
 # Although the original code defaults "splitting" in this case, seems like it may hurt a
 # little bit
-def greedy_heuristic_clustering(
-    members: tp.Sequence[tp.Sequence[int]],
+def compact_greedy_heuristic_clustering(
+    member_idxs: NDArray[np.int64],
+    member_offsets: NDArray[np.int64],
     centrals: NDArray[np.uint8],
     n_clusters: int,
     enforce_bounds: bool = False,
     lower_bound_factor: float = 0.5,
     upper_bound_factor: float = 1.5,
-) -> list[list[int]]:
-    r"""Group fine clusters into balanced coarse lists
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    r"""Group fine clusters into balanced coarse lists, in compact form
 
     Parameters
     ----------
-    members : sequence of sequences of int
-        Fine clusters, as row indices into ``fps``. Must partition ``range(N)`` (not
-        checked)
+    member_idxs : np.ndarray
+        Row indices into ``fps`` of the members of all fine clusters, concatenated.
+        Must be a permutation of ``range(N)`` (not checked)
+    member_offsets : np.ndarray
+        Members of fine cluster ``i`` are
+        ``member_idxs[member_offsets[i]:member_offsets[i + 1]]``
     centrals : np.ndarray
         Packed representative of each fine cluster (e.g. BitBirch centroids),
-        shape (len(members), F_packed)
+        shape (num_fine_clusters, F_packed)
     n_clusters : int
         Number of coarse clusters (lists)
     enforce_bounds : bool
@@ -98,11 +101,13 @@ def greedy_heuristic_clustering(
 
     Returns
     -------
-    list of list of int
-        Row indices of the fingerprints in each coarse list
+    tuple of np.ndarray
+        ``(coarse_idxs, coarse_offsets)``, the members of coarse list ``j`` are
+        ``coarse_idxs[coarse_offsets[j]:coarse_offsets[j + 1]]``
     """
-    n_samples = sum(len(m) for m in members)
-    if len(centrals) != len(members):
+    n_samples = len(member_idxs)
+    sizes = np.diff(member_offsets).astype(np.int64)
+    if len(centrals) != len(sizes):
         raise ValueError("One central is required per fine cluster")
     if n_clusters <= 0:
         raise ValueError("n_clusters must be a positive integer")
@@ -112,11 +117,8 @@ def greedy_heuristic_clustering(
     if upper_bound_factor < 1:
         raise ValueError("upper_bound_factor must satisfy upper_bound_factor >= 1")
 
-    unit_rows = [np.sort(np.asarray(cluster, dtype=np.int64)) for cluster in members]
     repres = np.asarray(centrals)
-    sizes = np.array([len(r) for r in unit_rows], dtype=np.int64)
-
-    n_clusters = min(n_clusters, len(unit_rows))
+    n_clusters = min(n_clusters, len(sizes))
     order = np.lexsort((np.arange(len(sizes)), -sizes))
 
     fine_cluster_seeds = _select_fine_cluster_seeds(repres, sizes, order, n_clusters)
@@ -125,16 +127,23 @@ def greedy_heuristic_clustering(
     lower_bound = math.floor(lower_bound_factor * n_samples / n_clusters)
     upper_bound = math.ceil(upper_bound_factor * n_samples / n_clusters)
     loads = np.zeros(n_clusters, dtype=np.int64)
-    coarse_lists: list[list[int]] = [[] for _ in range(n_clusters)]
+    # Each assignment is a piece (fine cluster, start, count) placed in a coarse list,
+    # the start and count refer to the sorted members of the fine cluster
+    piece_units: list[int] = []
+    piece_starts: list[int] = []
+    piece_counts: list[int] = []
+    piece_labels: list[int] = []
     for label, unit in enumerate(fine_cluster_seeds):
-        coarse_lists[label].extend(unit_rows[unit].tolist())
+        piece_units.append(int(unit))
+        piece_starts.append(0)
+        piece_counts.append(int(sizes[unit]))
+        piece_labels.append(label)
         loads[label] += sizes[unit]
 
     unit_is_fine_cluster_seed = np.zeros(len(sizes), dtype=bool)
     unit_is_fine_cluster_seed[fine_cluster_seeds] = True
     for unit in order[~unit_is_fine_cluster_seed[order]]:
-        rows = unit_rows[unit]
-        count = len(rows)
+        count = int(sizes[unit])
         remaining = n_samples - int(loads.sum())
         sims = jt_sim_packed(fine_cluster_seed_repres, repres[unit])
         needs = np.maximum(lower_bound - loads, 0)
@@ -144,7 +153,10 @@ def greedy_heuristic_clustering(
         )
         if list_fits.any():
             label = int(np.argmax(np.where(list_fits, sims, -1)))
-            coarse_lists[label].extend(rows.tolist())
+            piece_units.append(int(unit))
+            piece_starts.append(0)
+            piece_counts.append(count)
+            piece_labels.append(label)
             loads[label] += count
             continue
         # No single list can take the whole unit, spread it over the most similar
@@ -156,7 +168,10 @@ def greedy_heuristic_clustering(
                 count - num_used, upper_bound - loads[label], excess + needs[label]
             )
             if take > 0:
-                coarse_lists[label].extend(rows[num_used : num_used + take].tolist())
+                piece_units.append(int(unit))
+                piece_starts.append(num_used)
+                piece_counts.append(int(take))
+                piece_labels.append(int(label))
                 loads[label] += take
                 num_used += take
             if num_used == count:
@@ -170,4 +185,18 @@ def greedy_heuristic_clustering(
     # split beforehand (split_large_clusters=True in ivf.build_index_dir)
     if enforce_bounds and (loads.min() < lower_bound or loads.max() > upper_bound):
         raise RuntimeError("Coarse-list sizes are outside of the bounds")
-    return coarse_lists
+
+    # Pieces are grouped by coarse list, keeping the order in which they were placed
+    coarse_idxs_chunks = []
+    for piece in np.argsort(piece_labels, kind="stable"):
+        unit = piece_units[piece]
+        rows = np.sort(member_idxs[member_offsets[unit] : member_offsets[unit + 1]])
+        start = piece_starts[piece]
+        coarse_idxs_chunks.append(rows[start : start + piece_counts[piece]])
+    coarse_idxs = np.concatenate(coarse_idxs_chunks).astype(np.int64)
+    coarse_offsets = np.concatenate([[0], np.cumsum(loads)]).astype(np.int64)
+    return coarse_idxs, coarse_offsets
+
+
+# TODO: Implement a non-compact version (taking and returning lists of member
+# indices) if it is ever needed

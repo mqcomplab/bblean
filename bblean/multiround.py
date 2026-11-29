@@ -62,7 +62,7 @@ import numpy as np
 from bblean._console import get_console
 from bblean._timer import Timer
 from bblean._config import DEFAULTS
-from bblean.utils import batched, _numpy_streaming_save
+from bblean.utils import batched, _numpy_streaming_save, _save_compact_clusters
 from bblean.bitbirch import BitBirch
 from bblean.fingerprints import _get_fps_file_num
 
@@ -306,6 +306,7 @@ class _FinalTreeMergingRound(_TreeMergingRound):
         save_centroids: bool,
         check_indices: bool = True,
         dump_to_files_and_discard_tree: bool = True,
+        compact_cluster_files: bool = False,
         n_features: int | None = None,
     ) -> None:
         super().__init__(
@@ -323,6 +324,7 @@ class _FinalTreeMergingRound(_TreeMergingRound):
         self.save_tree = save_tree
         self.save_centroids = save_centroids
         self._dump_to_files_and_discard_tree = dump_to_files_and_discard_tree
+        self._compact_cluster_files = compact_cluster_files
         self._tree: BitBirch | None = None
 
     @property
@@ -378,13 +380,21 @@ class _FinalTreeMergingRound(_TreeMergingRound):
 
         if self.save_centroids:
             output = tree.get_centroids_mol_ids()
-            with open(self.out_dir / "clusters.pkl", mode="wb") as f:
-                pickle.dump(output["mol_ids"], f)
-            with open(self.out_dir / "cluster-centroids-packed.pkl", mode="wb") as f:
-                pickle.dump(output["centroids"], f)
+            cluster_mol_ids = output["mol_ids"]
+            if self._compact_cluster_files:
+                centroids_path = self.out_dir / "cluster-centroids-packed.npy"
+                _numpy_streaming_save(output["centroids"], centroids_path)
+            else:
+                pkl_path = self.out_dir / "cluster-centroids-packed.pkl"
+                with open(pkl_path, mode="wb") as f:
+                    pickle.dump(output["centroids"], f)
+        else:
+            cluster_mol_ids = tree.get_cluster_mol_ids()
+        if self._compact_cluster_files:
+            _save_compact_clusters(cluster_mol_ids, self.out_dir, "cluster")
         else:
             with open(self.out_dir / "clusters.pkl", mode="wb") as f:
-                pickle.dump(tree.get_cluster_mol_ids(), f)
+                pickle.dump(cluster_mol_ids, f)
 
 
 # Create a list of tuples of labels, file paths and start-end idxs
@@ -428,6 +438,7 @@ def run_multiround_bitbirch(
     mp_context: tp.Any = None,
     save_tree: bool = False,
     save_centroids: bool = True,
+    compact_cluster_files: bool = False,
     # Debug
     max_fps: int | None = None,
     verbose: bool = False,
@@ -545,6 +556,7 @@ def run_multiround_bitbirch(
     final_fn = _FinalTreeMergingRound(
         save_tree=save_tree,
         save_centroids=save_centroids,
+        compact_cluster_files=compact_cluster_files,
         merge_criterion=final_merge_criterion,
         threshold=threshold + midsection_threshold_change,
         **common_kwargs,

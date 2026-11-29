@@ -2,6 +2,7 @@ r"""Misc. utility functions"""
 
 import os
 import math
+import pickle
 import struct
 from pathlib import Path
 import itertools
@@ -205,7 +206,7 @@ class _NpyStreamWriter:
 # Save a list of numpy arrays into a single array in a streaming fashion, avoiding
 # stacking them in memory
 def _numpy_streaming_save(
-    fp_list: list[NDArray[np.integer]] | NDArray[np.integer], path: Path | str
+    fp_list: tp.Sequence[NDArray[np.integer]] | NDArray[np.integer], path: Path | str
 ) -> None:
     first_arr = np.asarray(fp_list[0])
     path = Path(path)
@@ -214,3 +215,51 @@ def _numpy_streaming_save(
     with _NpyStreamWriter(path, first_arr.dtype, first_arr.shape) as writer:
         for arr in fp_list:
             writer.write(arr)
+
+
+def _save_compact_clusters(
+    members: tp.Sequence[tp.Sequence[int]], out_dir: Path, prefix: str
+) -> None:
+    r"""Save clusters as ``<prefix>-idxs.npy`` and ``<prefix>-offsets.npy``
+
+    Members of cluster ``i`` are ``idxs[offsets[i]:offsets[i + 1]]``, both int64.
+    """
+    sizes = [len(m) for m in members]
+    offsets = np.concatenate([[0], np.cumsum(sizes, dtype=np.int64)]).astype(np.int64)
+    np.save(out_dir / f"{prefix}-offsets.npy", offsets)
+    with _NpyStreamWriter(out_dir / f"{prefix}-idxs.npy", np.int64) as writer:
+        for m in members:
+            writer.write(np.asarray(m, dtype=np.int64))
+
+
+def _load_compact_clusters(
+    in_dir: Path, prefix: str
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    r"""Memory-map the idxs and offsets saved by ``_save_compact_clusters``"""
+    idxs = np.load(in_dir / f"{prefix}-idxs.npy", mmap_mode="r")
+    offsets = np.load(in_dir / f"{prefix}-offsets.npy")
+    return idxs, offsets
+
+
+def _load_cluster_members(path: Path, use_global: bool = False) -> list[list[int]]:
+    r"""Load clusters from a pickle file, or from a dir with either format
+
+    In a dir, ``clusters.pkl`` or ``cluster-idxs.npy`` + ``cluster-offsets.npy`` are
+    loaded (``global-*`` if ``use_global``). If both formats are present an error is
+    raised
+    """
+    if not path.is_dir():
+        with open(path, mode="rb") as f:
+            return pickle.load(f)
+    pkl_path = path / ("global-clusters.pkl" if use_global else "clusters.pkl")
+    prefix = "global-cluster" if use_global else "cluster"
+    npy_path = path / f"{prefix}-idxs.npy"
+    if pkl_path.is_file() and npy_path.is_file():
+        raise ValueError(f"Both {pkl_path.name} and {npy_path.name} found in {path}")
+    if pkl_path.is_file():
+        with open(pkl_path, mode="rb") as f:
+            return pickle.load(f)
+    if not npy_path.is_file():
+        raise FileNotFoundError(f"Neither {pkl_path.name} nor {npy_path.name} found")
+    idxs, offsets = _load_compact_clusters(path, prefix)
+    return [idxs[offsets[i] : offsets[i + 1]].tolist() for i in range(len(offsets) - 1)]

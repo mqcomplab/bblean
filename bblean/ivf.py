@@ -5,6 +5,7 @@ the cluster space. Searches in this space use approximate nearest neighbors.
 """
 
 import json
+import itertools
 import warnings
 from pathlib import Path
 import dataclasses
@@ -14,7 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from bblean.bitbirch import BitBirch
-from bblean.greedy_heuristic_clustering import greedy_heuristic_clustering
+from bblean.greedy_heuristic_clustering import compact_greedy_heuristic_clustering
 from bblean.smiles import iter_smiles_from_paths
 from bblean.utils import _NpyStreamWriter
 from bblean.similarity import jt_sim_packed, jt_isim_medoid, centroid_from_sum
@@ -62,26 +63,33 @@ def _calc_central(fps: NDArray[np.uint8], kind: str) -> NDArray[np.uint8]:
 
 def _split_large_clusters(
     packed_fps: NDArray[np.uint8],
-    members: tp.Sequence[tp.Sequence[int]],
+    member_idxs: NDArray[np.int64],
+    member_offsets: NDArray[np.int64],
     packed_centrals: NDArray[np.uint8],
     capacity: int,
-) -> tuple[list[list[int]], NDArray[np.uint8]]:
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.uint8]]:
     r"""Bisect clusters larger than capacity, the pieces get centroids as centrals
 
-    ``fps`` and ``centrals`` must be packed.
+    ``fps`` and ``centrals`` must be packed. Clusters are given and returned as
+    compact ``(member_idxs, member_offsets)``
     """
-    new_members = []
+    new_idxs_chunks = []
+    new_sizes = []
     new_centrals = []
-    for i, cluster in enumerate(members):
+    for i in range(len(member_offsets) - 1):
+        cluster = member_idxs[member_offsets[i] : member_offsets[i + 1]]
         rows = np.sort(np.asarray(cluster, dtype=np.int64))
         if len(rows) <= capacity:
-            new_members.append(rows.tolist())
+            new_idxs_chunks.append(rows)
+            new_sizes.append(len(rows))
             new_centrals.append(packed_centrals[i])
             continue
         for part in _split_to_capacity(packed_fps, rows, capacity):
-            new_members.append(part.tolist())
+            new_idxs_chunks.append(part)
+            new_sizes.append(len(part))
             new_centrals.append(_calc_central(packed_fps[part], "centroid"))
-    return new_members, np.vstack(new_centrals)
+    new_offsets = np.concatenate([[0], np.cumsum(new_sizes)]).astype(np.int64)
+    return np.concatenate(new_idxs_chunks), new_offsets, np.vstack(new_centrals)
 
 
 @dataclasses.dataclass
@@ -143,21 +151,23 @@ def _write_smiles_bytes_and_offsets_in_chunks(
 
 
 def _write_coarse_cluster_ordered_fps(
-    fps: NDArray[np.uint8], mol_ids: tp.Sequence[list[int]], path: Path
+    fps: NDArray[np.uint8],
+    coarse_idxs: NDArray[np.int64],
+    coarse_offsets: NDArray[np.int64],
+    path: Path,
 ) -> None:
     r"""Write fps reordered so each coarse cluster is contiguous, one at a time"""
     out = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint8, shape=fps.shape)
-    start = 0
-    for rows in mol_ids:
-        out[start : start + len(rows)] = fps[rows]
-        start += len(rows)
+    for start, end in itertools.pairwise(coarse_offsets):
+        out[start:end] = fps[coarse_idxs[start:end]]
     out.flush()
     del out
 
 
 def build_index_dir(
     idx_dir: Path,
-    members: tp.Sequence[list[int]],
+    member_idxs: NDArray[np.int64],
+    member_offsets: NDArray[np.int64],
     fine_cluster_centrals: NDArray[np.uint8],
     fps: NDArray[np.uint8],
     smiles_files: tp.Sequence[Path] = (),
@@ -168,7 +178,7 @@ def build_index_dir(
     direct_reassignment: bool = False,
     split_large_clusters: bool = False,
     search_routing_method: str = "coarse-cluster-medoid",
-    method: str = "kmeans-weighted-normalized",
+    method: str = "greedy-heuristic",
     random_state: int | None = 42,
     **method_kwargs: tp.Any,
 ) -> None:
@@ -179,9 +189,12 @@ def build_index_dir(
     coarse cluster at a time. ``smiles_files`` (``*.smi``, in the same order as
     ``fps``) are optional, if given search results include smiles.
 
+    The fine clusters are given compactly (as saved in ``cluster-idxs.npy`` and
+    ``cluster-offsets.npy``): the members of fine cluster ``i`` are
+    ``member_idxs[member_offsets[i]:member_offsets[i + 1]]``.
     ``fine_cluster_centrals`` are the representatives of the fine clusters (e.g. the
-    BitBirch centroids), one per element of ``members``, in the same packing as
-    ``fps``. If ``split_large_clusters`` is True, fine clusters with more than
+    BitBirch centroids), one per fine cluster, in the same packing as ``fps``. If
+    ``split_large_clusters`` is True, fine clusters with more than
     ``ceil(N / n_clusters)`` members are bisected before the coarse clustering.
     ``random_state`` is only used by the k-means methods. ``search_routing_method``
     selects the representative of each coarse cluster used to route queries,
@@ -190,7 +203,12 @@ def build_index_dir(
     """
     idx_dir = Path(idx_dir)
     idx_dir.mkdir(parents=True, exist_ok=True)
-    num_clustered = sum(len(m) for m in members)
+    num_clustered = len(member_idxs)
+    if member_offsets[0] != 0 or member_offsets[-1] != num_clustered:
+        raise ValueError(
+            f"member_offsets must start at 0 and end at len(member_idxs)"
+            f" ({num_clustered}), got {member_offsets[0]} and {member_offsets[-1]}"
+        )
     if len(fps) != num_clustered:
         raise ValueError(
             f"Number of fingerprints ({len(fps)}) differs from the number of"
@@ -226,17 +244,18 @@ def build_index_dir(
 
     if split_large_clusters:
         capacity = math.ceil(n_samples / n_clusters)
-        members, fine_cluster_centrals = _split_large_clusters(
-            fps, members, fine_cluster_centrals, capacity
+        member_idxs, member_offsets, fine_cluster_centrals = _split_large_clusters(
+            fps, member_idxs, member_offsets, fine_cluster_centrals, capacity
         )
-
+    # Coarse clusters are compact: members of coarse cluster j are
+    # coarse_idxs[coarse_offsets[j]:coarse_offsets[j + 1]]
     if method == "greedy-heuristic":
         if direct_reassignment:
             raise ValueError(
                 "direct_reassignment is not supported by 'greedy-heuristic'"
             )
-        mol_ids = greedy_heuristic_clustering(
-            members, fine_cluster_centrals, n_clusters
+        coarse_idxs, coarse_offsets = compact_greedy_heuristic_clustering(
+            member_idxs, member_offsets, fine_cluster_centrals, n_clusters
         )
     else:
         unpacked_fine_cluster_centrals = unpack_fingerprints(
@@ -266,7 +285,7 @@ def build_index_dir(
                 weight_key = "kmeans__sample_weight"
             else:
                 weight_key = "sample_weight"
-            sizes = np.array([len(m) for m in members], dtype=np.float64)
+            sizes = np.diff(member_offsets).astype(np.float64)
             fit_kwargs[weight_key] = sizes
         if direct_reassignment:
             if base_method == "agglomerative":
@@ -288,33 +307,50 @@ def build_index_dir(
                 unpacked_chunk = unpack_fingerprints(fps_chunk, n_features)
                 label_chunks.append(predictor.predict(unpacked_chunk))
             labels = np.concatenate(label_chunks)
-            mol_ids = [(labels == i).nonzero()[0].tolist() for i in range(n_clusters)]
+            # Fingerprints grouped by label, in increasing index order within a label
+            coarse_idxs = np.argsort(labels, kind="stable").astype(np.int64)
+            label_counts = np.bincount(labels, minlength=n_clusters)
+            coarse_offsets = np.concatenate([[0], np.cumsum(label_counts)])
         else:
             labels = predictor.fit_predict(unpacked_fine_cluster_centrals, **fit_kwargs)
             num_centrals = len(unpacked_fine_cluster_centrals)
             n_clusters = n_clusters if num_centrals > n_clusters else num_centrals
-            mol_ids = BitBirch._new_ids_from_labels(members, labels, n_clusters)
+            # Each fine cluster goes whole to its label's coarse cluster. Molecules
+            # get the label of their fine cluster, and a stable sort by label keeps
+            # fine clusters (and their members) in their original order
+            fine_sizes = np.diff(member_offsets)
+            molecule_labels = np.repeat(labels, fine_sizes)
+            coarse_idxs = np.asarray(member_idxs)[
+                np.argsort(molecule_labels, kind="stable")
+            ].astype(np.int64)
+            label_counts = np.bincount(labels, weights=fine_sizes, minlength=n_clusters)
+            coarse_offsets = np.concatenate([[0], np.cumsum(label_counts)])
+    coarse_offsets = coarse_offsets.astype(np.int64)
 
     if sort:
-        mol_ids.sort(key=lambda x: len(x), reverse=True)
+        # Largest coarse clusters first, keeping the order of equally sized ones
+        size_order = np.argsort(-np.diff(coarse_offsets), kind="stable")
+        coarse_idxs = np.concatenate(
+            [coarse_idxs[coarse_offsets[j] : coarse_offsets[j + 1]] for j in size_order]
+        )
+        sorted_sizes = np.diff(coarse_offsets)[size_order]
+        coarse_offsets = np.concatenate([[0], np.cumsum(sorted_sizes)]).astype(np.int64)
     coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
     coarse_cluster_centrals = np.vstack(
-        [_calc_central(fps[m], coarse_central_kind) for m in mol_ids]
+        [
+            _calc_central(fps[coarse_idxs[start:end]], coarse_central_kind)
+            for start, end in itertools.pairwise(coarse_offsets)
+        ]
     )
-    coarse_cluster_sizes = [len(m) for m in mol_ids]
-    coarse_cluster_offsets = np.concatenate([[0], np.cumsum(coarse_cluster_sizes)])
-    original_fp_idxs = np.concatenate([np.asarray(m, dtype=np.int64) for m in mol_ids])
     _write_coarse_cluster_ordered_fps(
-        fps, mol_ids, idx_dir / "global-cluster-fps-packed.npy"
+        fps, coarse_idxs, coarse_offsets, idx_dir / "global-cluster-fps-packed.npy"
     )
     np.save(
         idx_dir / "global-cluster-centrals-packed.npy",
         coarse_cluster_centrals,
     )
-    np.save(
-        idx_dir / "global-cluster-offsets.npy", coarse_cluster_offsets.astype(np.int64)
-    )
-    np.save(idx_dir / "global-cluster-original-fp-idxs.npy", original_fp_idxs)
+    np.save(idx_dir / "global-cluster-offsets.npy", coarse_offsets)
+    np.save(idx_dir / "global-cluster-idxs.npy", coarse_idxs)
     with open(idx_dir / "search-routing-method.json", mode="wt", encoding="utf-8") as f:
         json.dump({"search_routing_method": search_routing_method}, f)
 
@@ -348,7 +384,7 @@ class IVFIndex:
         )
         self._coarse_cluster_offsets = np.load(idx_dir / "global-cluster-offsets.npy")
         self._original_fp_idxs = np.load(
-            idx_dir / "global-cluster-original-fp-idxs.npy", mmap_mode="r"
+            idx_dir / "global-cluster-idxs.npy", mmap_mode="r"
         )
         # SMILES of fingerprint i: smiles_bytes[smiles_offsets[i]:smiles_offsets[i+1]]
         self._smiles_bytes = None
@@ -363,15 +399,6 @@ class IVFIndex:
     @property
     def search_routing_method(self) -> str:
         return self._search_routing_method
-
-    @property
-    def members(self) -> list[list[int]]:
-        r"""Original fingerprint indices of each coarse cluster"""
-        offsets = self._coarse_cluster_offsets
-        return [
-            self._original_fp_idxs[offsets[j] : offsets[j + 1]].tolist()
-            for j in range(len(offsets) - 1)
-        ]
 
     def _select_coarse_clusters(
         self, query_fp_packed: NDArray[np.uint8], n_probe: int
