@@ -41,7 +41,7 @@ def _calc_centrals(
             )
             for c in cluster_fps
         ]
-    raise ValueError(f"Unknown arg {kind} use 'medoids|centroids'")
+    raise ValueError(f"Unknown arg {kind} use 'medoid|centroid'")
 
 
 def jt_isim_chi(
@@ -122,7 +122,7 @@ def jt_dbi(
         if not input_is_packed:
             centrals = [pack_fingerprints(c) for c in centrals]
 
-    # Centrals can be 'medoids' or 'centroids'
+    # Centrals can be 'medoid' or 'centroid'
     if not input_is_packed:
         cluster_fps = [pack_fingerprints(c) for c in cluster_fps]
     # Packed cluster_fps required for DBI

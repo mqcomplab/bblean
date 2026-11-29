@@ -79,6 +79,14 @@ if build_extensions:
             extra_compile_args=extra_compile_args
             + ([] if WIN else ["-ffp-contract=off"]),
         ),
+        Pybind11Extension(
+            ".".join((name, "_cpp_ivf")),
+            [str((Path(name) / "csrc" / "ivf.cpp"))],
+            include_dirs=[pybind11.get_include()],
+            language="c++",
+            cxx_std=17,
+            extra_compile_args=extra_compile_args,
+        ),
     ]
 
 setuptools.setup(**_setup_kwargs)

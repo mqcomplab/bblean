@@ -5,8 +5,10 @@ import warnings
 import random
 import typing as tp
 import math
+import itertools
 import shutil
 import sys
+import tempfile
 import pickle
 import multiprocessing as mp
 import multiprocessing.shared_memory as shmem
@@ -18,7 +20,13 @@ from typer import Typer, Argument, Option, Abort, Context, Exit
 from bblean._memory import launch_monitor_rss_daemon
 from bblean._timer import Timer
 from bblean._config import DEFAULTS, collect_system_specs_and_dump_config, TSNE_SEED
-from bblean.utils import _import_bitbirch_variant, batched
+from bblean.utils import (
+    _import_bitbirch_variant,
+    batched,
+    _save_compact_clusters,
+    _load_cluster_members,
+    _numpy_streaming_save,
+)
 
 app = Typer(
     rich_markup_mode="markdown",
@@ -77,7 +85,10 @@ def _main(
     pass
 
 
-def _int_or_none(value: str) -> int | None:
+def _int_or_none(value: str | int | None) -> int | None:
+    # Typer also passes the (already typed) default value through the parser
+    if not isinstance(value, str):
+        return value
     return None if value.lower() == "none" else int(value)
 
 
@@ -111,7 +122,6 @@ def _compare(
     ] = True,
 ) -> None:
     r"""Compare two clusterings of the same data, using different metrics"""
-    import pickle
     import numpy as np
 
     from sklearn.metrics import adjusted_mutual_info_score, adjusted_rand_score
@@ -120,28 +130,20 @@ def _compare(
 
     console = get_console(silent=not verbose)
 
-    if clusters_a_path.is_dir():
-        clusters_a_path = clusters_a_path / "clusters.pkl"
-
-    if clusters_b_path.is_dir():
-        clusters_b_path = clusters_b_path / "clusters.pkl"
-
     with console.status("[italic]Collecting labels...[/italic]", spinner="dots"):
-        with open(clusters_a_path, mode="rb") as f:
-            clusters = pickle.load(f)
-            total = sum(len(c) for c in clusters)
-            true_labels = np.empty(total, dtype=np.uint64)
-            for i, mol_ids in enumerate(clusters):
-                true_labels[mol_ids] = i
-            idxs_a = np.concatenate(clusters[:top])
+        clusters = _load_cluster_members(clusters_a_path)
+        total = sum(len(c) for c in clusters)
+        true_labels = np.empty(total, dtype=np.uint64)
+        for i, mol_ids in enumerate(clusters):
+            true_labels[mol_ids] = i
+        idxs_a = np.concatenate(clusters[:top])
 
-        with open(clusters_b_path, mode="rb") as f:
-            clusters = pickle.load(f)
-            total = sum(len(c) for c in clusters)
-            pred_labels = np.empty(total, dtype=np.uint64)
-            for i, mol_ids in enumerate(clusters):
-                pred_labels[mol_ids] = i
-            idxs_b = np.concatenate(clusters[:top])
+        clusters = _load_cluster_members(clusters_b_path)
+        total = sum(len(c) for c in clusters)
+        pred_labels = np.empty(total, dtype=np.uint64)
+        for i, mol_ids in enumerate(clusters):
+            pred_labels[mol_ids] = i
+        idxs_b = np.concatenate(clusters[:top])
     if use_first_clustering_indices:
         idxs = idxs_a
     else:
@@ -176,7 +178,10 @@ def _compare(
 def _table_summary(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -264,12 +269,13 @@ def _table_summary(
     console = get_console(silent=not verbose)
     # Imports may take a bit of time since sklearn is slow, so start the spinner here
     with console.status("[italic]Analyzing clusters...[/italic]", spinner="dots"):
+        clusters = _load_cluster_members(clusters_path)
         if clusters_path.is_dir():
-            clusters_path = clusters_path / "clusters.pkl"
-        with open(clusters_path, mode="rb") as f:
-            clusters = pickle.load(f)
+            clusters_dir = clusters_path
+        else:
+            clusters_dir = clusters_path.parent
         if fps_path is None:
-            input_fps_path = clusters_path.parent / "input-fps"
+            input_fps_path = clusters_dir / "input-fps"
             if input_fps_path.is_dir() and _has_files_or_valid_symlinks(input_fps_path):
                 fps_path = input_fps_path
             else:
@@ -357,17 +363,17 @@ def _table_summary(
                 input_is_packed=input_is_packed,
                 min_size=metrics_min_size,
             )
-            clusters = ca.get_top_cluster_fps()
+            top_cluster_fps = ca.get_top_cluster_fps()
         with console.status("[italic]Calculating centrals...[/italic]", spinner="dots"):
-            centrals = _calc_centrals(clusters, kind="centroid")
+            centrals = _calc_centrals(top_cluster_fps, kind="centroid")
         if "chi" in chosen:
-            chi = jt_isim_chi(clusters, centrals=centrals, verbose=verbose)
+            chi = jt_isim_chi(top_cluster_fps, centrals=centrals, verbose=verbose)
             console.print(f"    - CHI index: {chi:.4f} (Higher is better)")
         if "dbi" in chosen:
-            dbi = jt_dbi(clusters, centrals=centrals, verbose=verbose)
+            dbi = jt_dbi(top_cluster_fps, centrals=centrals, verbose=verbose)
             console.print(f"    - DBI index: {dbi:.4e} (Lower is better)")
         if "dunn" in chosen:
-            dunn = jt_isim_dunn(clusters, verbose=verbose)
+            dunn = jt_isim_dunn(top_cluster_fps, verbose=verbose)
             console.print(f"    - Dunn index: {dunn:.4f} (Higher is better)")
 
 
@@ -375,7 +381,10 @@ def _table_summary(
 def _plot_isim(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -447,8 +456,9 @@ def _plot_isim(
         )
 
         if clusters_path.is_dir():
-            clusters_path = clusters_path / "clusters.pkl"
-        config_path = clusters_path.parent / "config.json"
+            config_path = clusters_path / "config.json"
+        else:
+            config_path = clusters_path.parent / "config.json"
         if threshold is None:
             if config_path.exists():
                 with open(config_path, mode="rt", encoding="utf-8") as f:
@@ -495,7 +505,10 @@ def _plot_isim(
 def _plot_pops(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -548,6 +561,10 @@ def _plot_pops(
         bool,
         Option("--show/--no-show", hidden=True),
     ] = True,
+    use_global: Annotated[
+        bool,
+        Option("--global/--no-global", hidden=True),
+    ] = False,
 ) -> None:
     r"""Population plot of the clustering results"""
     from bblean._console import get_console
@@ -572,6 +589,7 @@ def _plot_pops(
             verbose=verbose,
             save=save,
             show=show,
+            use_global=use_global,
         )
 
 
@@ -579,7 +597,10 @@ def _plot_pops(
 def _plot_umap(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -665,6 +686,10 @@ def _plot_umap(
             rich_help_panel="Advanced",
         ),
     ] = None,
+    use_global: Annotated[
+        bool,
+        Option("--global/--no-global", hidden=True),
+    ] = False,
 ) -> None:
     r"""UMAP visualization of the clustering results"""
     from bblean._console import get_console
@@ -697,6 +722,7 @@ def _plot_umap(
             verbose=verbose,
             save=save,
             show=show,
+            use_global=use_global,
         )
 
 
@@ -704,7 +730,10 @@ def _plot_umap(
 def _plot_pca(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -765,6 +794,10 @@ def _plot_pca(
         str | None,
         Option("--filename"),
     ] = None,
+    use_global: Annotated[
+        bool,
+        Option("--global/--no-global", hidden=True),
+    ] = False,
 ) -> None:
     r"""PCA visualization of the clustering results"""
     from bblean._console import get_console
@@ -789,6 +822,7 @@ def _plot_pca(
             verbose=verbose,
             save=save,
             show=show,
+            use_global=use_global,
         )
 
 
@@ -796,7 +830,10 @@ def _plot_pca(
 def _plot_tsne(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -920,6 +957,10 @@ def _plot_tsne(
         bool,
         Option("--show/--no-show", hidden=True),
     ] = True,
+    use_global: Annotated[
+        bool,
+        Option("--global/--no-global", hidden=True),
+    ] = False,
 ) -> None:
     r"""t-SNE visualization of the clustering results"""
     from bblean._console import get_console
@@ -956,6 +997,7 @@ def _plot_tsne(
             verbose=verbose,
             save=save,
             show=show,
+            use_global=use_global,
         )
 
 
@@ -963,7 +1005,10 @@ def _plot_tsne(
 def _plot_summary(
     clusters_path: Annotated[
         Path,
-        Argument(help="Path to the clusters file, or a dir with a clusters.pkl file"),
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
     ],
     fps_path: Annotated[
         Path | None,
@@ -990,7 +1035,7 @@ def _plot_summary(
         Path | None,
         Option(
             "-s",
-            "--smiles-path",
+            "--smiles",
             show_default=False,
             help="Optional smiles path, if passed a scaffold analysis is performed",
         ),
@@ -1040,6 +1085,10 @@ def _plot_summary(
         bool,
         Option("--show/--no-show", hidden=True),
     ] = True,
+    use_global: Annotated[
+        bool,
+        Option("--global/--no-global", hidden=True),
+    ] = False,
 ) -> None:
     r"""Summary plot of the clustering results"""
     from bblean._console import get_console
@@ -1066,6 +1115,7 @@ def _plot_summary(
             verbose=verbose,
             save=save,
             show=show,
+            use_global=use_global,
         )
 
 
@@ -1117,6 +1167,16 @@ def _guess_threshold(
     console.print(f"Estimated optimal threshold: {thresh:.4f}")
 
 
+def _resolve_compact_cluster_files(
+    compact_cluster_files: bool | None, build_idx: bool
+) -> bool:
+    if not build_idx:
+        return bool(compact_cluster_files)
+    if compact_cluster_files is False:
+        raise ValueError("--no-compact-cluster-files can't be used with --build-idx")
+    return True
+
+
 @app.command("run")
 def _run(
     ctx: Context,
@@ -1130,6 +1190,15 @@ def _run(
             "-o",
             "--out-dir",
             help="Dir to dump the output files",
+        ),
+    ] = None,
+    smiles_path: Annotated[
+        Path | None,
+        Option(
+            "-s",
+            "--smiles",
+            show_default=False,
+            help="Optional smiles path, to store smiles with results",
         ),
     ] = None,
     overwrite: Annotated[bool, Option(help="Allow overwriting output files")] = False,
@@ -1267,6 +1336,26 @@ def _run(
         bool,
         Option("-v/-V", "--verbose/--no-verbose"),
     ] = True,
+    build_idx: Annotated[
+        bool,
+        Option("--build-idx/--no-build-idx", hidden=True),
+    ] = False,
+    compact_cluster_files: Annotated[
+        bool | None,
+        Option(
+            "--compact-cluster-files/--no-compact-cluster-files",
+            help="Save clusters as cluster-idxs.npy and cluster-offsets.npy instead of"
+            " clusters.pkl",
+        ),
+    ] = None,
+    idx_method: Annotated[
+        str,
+        Option("--idx-method", hidden=True),
+    ] = "greedy-heuristic",
+    idx_n_clusters: Annotated[
+        int | None,
+        Option("--n-clusters", hidden=True),
+    ] = None,
 ) -> None:
     r"""Run standard, serial BitBIRCH clustering over `*.npy` fingerprint files"""
     # TODO: Remove code duplication with multiround
@@ -1282,6 +1371,10 @@ def _run(
         refine_num = 1
     ctx.params["refine_rounds"] = refine_rounds
     ctx.params["refine_num"] = refine_num
+    compact_cluster_files = _resolve_compact_cluster_files(
+        compact_cluster_files, build_idx
+    )
+    ctx.params["compact_cluster_files"] = compact_cluster_files
 
     BitBirch, set_merge = _import_bitbirch_variant(variant)
 
@@ -1378,20 +1471,24 @@ def _run(
     if variant == "lean":
         tree.delete_internal_nodes()
     # Dump outputs (peak memory, timings, config, cluster ids)
-    if save_centroids:
-        if variant != "lean":
-            console.print("Can't save centroids for non-lean variants", style="red")
-            with open(out_dir / "clusters.pkl", mode="wb") as f:
-                pickle.dump(tree.get_cluster_mol_ids(), f)
+    if save_centroids and variant == "lean":
+        output = tree.get_centroids_mol_ids()
+        cluster_mol_ids = output["mol_ids"]
+        if compact_cluster_files:
+            centroids_path = out_dir / "cluster-centroids-packed.npy"
+            _numpy_streaming_save(output["centroids"], centroids_path)
         else:
-            output = tree.get_centroids_mol_ids()
-            with open(out_dir / "clusters.pkl", mode="wb") as f:
-                pickle.dump(output["mol_ids"], f)
             with open(out_dir / "cluster-centroids-packed.pkl", mode="wb") as f:
                 pickle.dump(output["centroids"], f)
     else:
+        if save_centroids:
+            console.print("Can't save centroids for non-lean variants", style="red")
+        cluster_mol_ids = tree.get_cluster_mol_ids()
+    if compact_cluster_files:
+        _save_compact_clusters(cluster_mol_ids, out_dir, "cluster")
+    else:
         with open(out_dir / "clusters.pkl", mode="wb") as f:
-            pickle.dump(tree.get_cluster_mol_ids(), f)
+            pickle.dump(cluster_mol_ids, f)
 
     collect_system_specs_and_dump_config(ctx.params)
     timer.dump(out_dir / "timings.json")
@@ -1399,12 +1496,31 @@ def _run(
     # Symlink or copy fingerprint files
     input_fps_dir = (out_dir / "input-fps").resolve()
     input_fps_dir.mkdir()
+
+    input_smiles_dir = (out_dir / "input-smiles").resolve()
+    smiles_files = []
+    if smiles_path:
+        smiles_files = (
+            [smiles_path]
+            if not smiles_path.is_dir()
+            else sorted(smiles_path.glob("*.smi"))
+        )
+    if smiles_files:
+        input_smiles_dir.mkdir()
     if copy_inputs:
         for file in input_files:
             shutil.copy(file, input_fps_dir / file.name)
+        for file in smiles_files:
+            shutil.copy(file, input_smiles_dir / file.name)
     else:
         for file in input_files:
             (input_fps_dir / file.name).symlink_to(file.resolve())
+        for file in smiles_files:
+            (input_smiles_dir / file.name).symlink_to(file.resolve())
+
+    # Build the index with defaults
+    if build_idx:
+        _build_idx(out_dir, method=idx_method, n_clusters=idx_n_clusters)
 
 
 # TODO: Currently sometimes after a round is triggered *more* files are output, since
@@ -1603,6 +1719,26 @@ def _multiround(
         bool,
         Option("--cleanup/--no-cleanup", hidden=True),
     ] = True,
+    build_idx: Annotated[
+        bool,
+        Option("--build-idx/--no-build-idx", hidden=True),
+    ] = False,
+    compact_cluster_files: Annotated[
+        bool | None,
+        Option(
+            "--compact-cluster-files/--no-compact-cluster-files",
+            help="Save clusters as cluster-idxs.npy and cluster-offsets.npy instead of"
+            " clusters.pkl",
+        ),
+    ] = None,
+    idx_method: Annotated[
+        str,
+        Option("--idx-method", hidden=True),
+    ] = "greedy-heuristic",
+    idx_n_clusters: Annotated[
+        int | None,
+        Option("--n-clusters", hidden=True),
+    ] = None,
 ) -> None:
     r"""Run multi-round BitBIRCH clustering, optionally parallelize over `*.npy` files"""  # noqa:E501
     from bblean._console import get_console
@@ -1610,6 +1746,10 @@ def _multiround(
     from bblean.fingerprints import _get_fps_file_num
 
     console = get_console(silent=not verbose)
+    compact_cluster_files = _resolve_compact_cluster_files(
+        compact_cluster_files, build_idx
+    )
+    ctx.params["compact_cluster_files"] = compact_cluster_files
 
     # Set multiprocessing start method
     if fork and not sys.platform == "linux":
@@ -1669,6 +1809,7 @@ def _multiround(
         # Advanced
         save_tree=save_tree,
         save_centroids=save_centroids,
+        compact_cluster_files=compact_cluster_files,
         bin_size=bin_size,
         max_tasks_per_process=max_tasks_per_process,
         refinement_before_midsection=refinement_before_midsection,
@@ -1693,6 +1834,10 @@ def _multiround(
     else:
         for file in input_files:
             (input_fps_dir / file.name).symlink_to(file.resolve())
+
+    # Build the index with defaults
+    if build_idx:
+        _build_idx(out_dir, method=idx_method, n_clusters=idx_n_clusters)
 
 
 @app.command("fps-info", rich_help_panel="Fingerprints")
@@ -2078,6 +2223,275 @@ def _split_fps(
     console.print(
         f"Finished. Outputs written to {str(tp.cast(Path, out_dir) / stem)}.<idx>.npy"
     )
+
+
+@app.command("query-idx", hidden=True)
+def _query_idx(
+    idx_path: Annotated[
+        Path,
+        Argument(help="Path to the index dir, or its parent dir with index files"),
+    ],
+    query: Annotated[
+        str,
+        Option("-s", "--smiles"),
+    ] = "",
+    k: Annotated[
+        int,
+        Option("-k", "--num"),
+    ] = 10,
+    threshold: Annotated[
+        float,
+        Option("-t", "--threshold"),
+    ] = 0.0,
+    num_probe: Annotated[
+        int,
+        Option("-p", "--probe"),
+    ] = 1,
+    n_features: Annotated[
+        int,
+        Option("-n", "--n-features"),
+    ] = DEFAULTS.n_features,
+    fp_kind: Annotated[
+        str,
+        Option("-f", "--fp-kind"),
+    ] = DEFAULTS.fp_kind,
+) -> None:
+    from bblean._console import get_console
+    from bblean.fingerprints import fps_from_smiles
+    from bblean.ivf import IVFIndex
+
+    console = get_console()
+    index = IVFIndex(idx_path)
+    query_fp = fps_from_smiles([query], kind=fp_kind, n_features=n_features, pack=True)[
+        0
+    ]
+    results_list = index.search(query_fp, n_probe=num_probe, threshold=threshold, k=k)
+
+    for r in results_list:
+        console.print(r)
+
+
+def _get_compact_clusters_dir(clusters_path: Path) -> Path:
+    if not clusters_path.is_dir():
+        raise ValueError(
+            "clusters path must be a dir for building IVF or global clustering."
+            " This limitation may be lifted in the future"
+        )
+    if not (clusters_path / "cluster-idxs.npy").exists():
+        raise ValueError(
+            "cluster-idxs.npy and cluster-offsets.npy are required for building the"
+            " IVF index, run 'bb run' or 'bb multiround' with --compact-cluster-files"
+        )
+    # TODO: If this file doesn't exist, it will have to be created on-the-fly
+    if not (clusters_path / "cluster-centroids-packed.npy").exists():
+        raise ValueError(
+            "cluster-centroids-packed.npy must be saved for building IVF or global"
+            " clustering. This limitation may be lifted in the future"
+        )
+    return clusters_path
+
+
+def _merge_fps_files_in_chunks(
+    fps_files: list[Path], out_file: Path, chunk_size: int = 65536
+) -> None:
+    r"""Concatenate packed fps files into a single .npy file, in chunks"""
+    import numpy as np
+
+    arrays = [np.load(f, mmap_mode="r") for f in fps_files]
+    num_rows = sum(len(a) for a in arrays)
+    shape = (num_rows, arrays[0].shape[1])
+    out = np.lib.format.open_memmap(out_file, mode="w+", dtype=np.uint8, shape=shape)
+    start = 0
+    for a in arrays:
+        for chunk_start in range(0, len(a), chunk_size):
+            chunk = a[chunk_start : chunk_start + chunk_size]
+            out[start : start + len(chunk)] = chunk
+            start += len(chunk)
+    out.flush()
+    del out
+
+
+@app.command("build-idx", hidden=True)
+def _build_idx(
+    clusters_path: Annotated[
+        Path,
+        Argument(
+            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
+            " cluster-idxs.npy + cluster-offsets.npy files"
+        ),
+    ],
+    fps_path: Annotated[
+        Path | None,
+        Option(
+            "-f",
+            "--fps-path",
+            help="Path to fingerprint file, or directory with fingerprint files",
+            show_default=False,
+        ),
+    ] = None,
+    smiles_path: Annotated[
+        Path | None,
+        Option(
+            "-s",
+            "--smiles",
+            show_default=False,
+            help="Optional smiles path, if used smiles are returned in search results",
+        ),
+    ] = None,
+    method: Annotated[
+        str,
+        Option("--method"),
+    ] = "greedy-heuristic",
+    n_clusters: Annotated[
+        int | None,
+        Option("--n-clusters"),
+    ] = None,
+    direct_reassignment: Annotated[
+        bool,
+        Option("-d/-D", "--direct-reassignment/--no-direct-reassignment"),
+    ] = False,
+    split_large_clusters: Annotated[
+        bool,
+        Option("--split-large-clusters/--no-split-large-clusters"),
+    ] = False,
+    centrals: Annotated[
+        str,
+        Option(
+            "--fine-cluster-centrals",
+            help="Fine cluster representatives: centroid|medoid",
+        ),
+    ] = "centroid",
+    search_routing_method: Annotated[
+        str,
+        Option(
+            "--search-routing-method",
+            help="How queries are routed to coarse clusters:"
+            " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<num>"
+            " (num summaries per coarse cluster, e.g. coarse-summary-4)",
+        ),
+    ] = "coarse-cluster-medoid",
+    compact_index: Annotated[
+        bool,
+        Option(
+            "--compact-index/--no-compact-index",
+            help="Encode index in a compact manner, around 4x smaller but 15-20%"
+            " slower search",
+        ),
+    ] = True,
+    verbose: Annotated[
+        bool,
+        Option("--verbose/--no-verbose"),
+    ] = True,
+) -> None:
+    import numpy as np
+    from bblean.utils import _has_files_or_valid_symlinks, _load_compact_clusters
+    from bblean.ivf import build_index_dir, _calc_central
+
+    from bblean._console import get_console
+
+    console = get_console(silent=not verbose)
+    if centrals not in ("centroid", "medoid"):
+        raise ValueError("--centrals must be 'centroid' or 'medoid'")
+    clusters_dir = _get_compact_clusters_dir(clusters_path)
+    cluster_idxs, cluster_offsets = _load_compact_clusters(clusters_dir, "cluster")
+    centroids_packed = np.load(
+        clusters_dir / "cluster-centroids-packed.npy", mmap_mode="r"
+    )
+
+    inferred_fps_path = clusters_dir / "input-fps"
+    symlink_fps = False
+    if fps_path is None:
+        fps_path = inferred_fps_path
+    elif inferred_fps_path.is_dir():
+        raise ValueError("Fingerprints are already present in cluster dir")
+    else:
+        symlink_fps = True
+
+    if fps_path.is_dir() and _has_files_or_valid_symlinks(fps_path):
+        fps_files = sorted(fps_path.glob("*.npy"))
+    elif fps_path.is_file():
+        fps_files = [fps_path]
+    else:
+        raise ValueError("Fingerprints are required to build the index")
+
+    inferred_smiles_path = clusters_dir / "input-smiles"
+    if smiles_path is not None:
+        if inferred_smiles_path.is_dir():
+            raise ValueError("Smiles already present in cluster dir")
+        if smiles_path.is_dir():
+            smiles_files = sorted(smiles_path.glob("*.smi"))
+        else:
+            smiles_files = [smiles_path]
+    elif inferred_smiles_path.is_dir() and _has_files_or_valid_symlinks(
+        inferred_smiles_path
+    ):
+        smiles_files = sorted(inferred_smiles_path.glob("*.smi"))
+    else:
+        smiles_files = []
+        msg = "Smiles won't be returned when searching index, please use --smiles"
+        warnings.warn(msg)
+
+    # Multiple fps files are merged into a temporary file, deleted after the build
+    with tempfile.TemporaryDirectory(dir=clusters_dir) as tmp_dir:
+        if len(fps_files) > 1:
+            merged_fps_file = Path(tmp_dir) / "merged-fps.npy"
+            with console.status(
+                "[italic]Merging fingerprint files for IVF index...[/italic]",
+                spinner="dots",
+            ):
+                _merge_fps_files_in_chunks(fps_files, merged_fps_file)
+            fps = np.load(merged_fps_file, mmap_mode="r")  # packed
+        else:
+            fps = np.load(fps_files[0], mmap_mode="r")  # packed
+
+        if centrals == "medoid":
+            warnings.warn(
+                "Using medoids as fine cluster centrals can be very computationally"
+                " costly, and the gains in recall are small",
+                stacklevel=2,
+            )
+            with console.status(
+                "[italic]Calculating medoids for IVF index...[/italic]",
+                spinner="dots",
+            ):
+                fine_cluster_centrals = np.vstack(
+                    [
+                        _calc_central(fps[cluster_idxs[start:end]], "medoid")
+                        for start, end in itertools.pairwise(cluster_offsets)
+                    ]
+                )
+        else:
+            fine_cluster_centrals = centroids_packed
+
+        with console.status("[italic]Building IVF index...[/italic]", spinner="dots"):
+            build_index_dir(
+                clusters_dir,
+                cluster_idxs,
+                cluster_offsets,
+                fine_cluster_centrals,
+                fps,
+                smiles_files,
+                n_clusters=n_clusters,
+                method=method,
+                input_is_packed=True,
+                sort=True,
+                direct_reassignment=direct_reassignment,
+                split_large_clusters=split_large_clusters,
+                search_routing_method=search_routing_method,
+                compact_index=compact_index,
+            )
+        del fps
+
+    with console.status("[italic]Saving inputs...[/italic]", spinner="dots"):
+        if symlink_fps:
+            inferred_fps_path.mkdir()
+            for file in fps_files:
+                (inferred_fps_path / file.name).symlink_to(file.resolve())
+        if smiles_path is not None:
+            inferred_smiles_path.mkdir()
+            for file in smiles_files:
+                (inferred_smiles_path / file.name).symlink_to(file.resolve())
+    console.print("Successfully built IVF index")
 
 
 @app.command("fps-shuffle", rich_help_panel="Fingerprints")

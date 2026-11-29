@@ -2,7 +2,6 @@ r"""Plotting and visualization convenience functions"""
 
 import warnings
 from pathlib import Path
-import pickle
 import random
 import typing as tp
 
@@ -17,7 +16,12 @@ from sklearn.preprocessing import StandardScaler, normalize as normalize_feature
 from sklearn.decomposition import PCA
 import umap
 
-from bblean.utils import batched, _num_avail_cpus, _has_files_or_valid_symlinks
+from bblean.utils import (
+    batched,
+    _num_avail_cpus,
+    _has_files_or_valid_symlinks,
+    _load_cluster_members,
+)
 from bblean.analysis import ClusterAnalysis, cluster_analysis
 from bblean._config import TSNE_SEED
 
@@ -547,14 +551,13 @@ def _dispatch_visualization(
     verbose: bool = True,
     save: bool = True,
     show: bool = True,
+    use_global: bool = False,
     warn_nan: bool = True,
 ) -> tuple[plt.Figure, tuple[plt.Axes, ...]]:
-    if clusters_path.is_dir():
-        clusters_path = clusters_path / "clusters.pkl"
-    with open(clusters_path, mode="rb") as f:
-        clusters = pickle.load(f)
+    clusters = _load_cluster_members(clusters_path, use_global=use_global)
+    clusters_dir = clusters_path if clusters_path.is_dir() else clusters_path.parent
     if fps_path is None:
-        input_fps_path = clusters_path.parent / "input-fps"
+        input_fps_path = clusters_dir / "input-fps"
         if input_fps_path.is_dir() and _has_files_or_valid_symlinks(input_fps_path):
             fps_path = input_fps_path
         else:
