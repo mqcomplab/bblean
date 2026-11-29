@@ -38,7 +38,7 @@
   <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
 <link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
 
-    <script src="../../_static/documentation_options.js?v=fdbf175a"></script>
+    <script src="../../_static/documentation_options.js?v=aeadd66a"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../../_static/design-tabs.js?v=fcb327ea"></script>
@@ -437,34 +437,16 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">rich.console</span><span class="w"> </span><span class="kn">import</span> <span class="n">Console</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">numpy.typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">NDArray</span>
 
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean._console</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_console</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean._timer</span><span class="w"> </span><span class="kn">import</span> <span class="n">Timer</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean._config</span><span class="w"> </span><span class="kn">import</span> <span class="n">DEFAULTS</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">bblean.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">batched</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">bblean.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">batched</span><span class="p">,</span> <span class="n">_numpy_streaming_save</span><span class="p">,</span> <span class="n">_save_compact_clusters</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean.bitbirch</span><span class="w"> </span><span class="kn">import</span> <span class="n">BitBirch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean.fingerprints</span><span class="w"> </span><span class="kn">import</span> <span class="n">_get_fps_file_num</span>
 
 <span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"run_multiround_bitbirch"</span><span class="p">]</span>
-
-
-<span class="c1"># Save a list of numpy arrays into a single array in a streaming fashion, avoiding</span>
-<span class="c1"># stacking them in memory</span>
-<span class="k">def</span><span class="w"> </span><span class="nf">_numpy_streaming_save</span><span class="p">(</span>
-    <span class="n">fp_list</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">NDArray</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">]]</span> <span class="o">|</span> <span class="n">NDArray</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">],</span> <span class="n">path</span><span class="p">:</span> <span class="n">Path</span> <span class="o">|</span> <span class="nb">str</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-    <span class="n">first_arr</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">ascontiguousarray</span><span class="p">(</span><span class="n">fp_list</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
-    <span class="n">header</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">lib</span><span class="o">.</span><span class="n">format</span><span class="o">.</span><span class="n">header_data_from_array_1_0</span><span class="p">(</span><span class="n">first_arr</span><span class="p">)</span>
-    <span class="n">header</span><span class="p">[</span><span class="s2">"shape"</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">fp_list</span><span class="p">),</span> <span class="nb">len</span><span class="p">(</span><span class="n">first_arr</span><span class="p">))</span>
-    <span class="n">path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span><span class="p">:</span>
-        <span class="n">path</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">with_suffix</span><span class="p">(</span><span class="s2">".npy"</span><span class="p">)</span>
-    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-        <span class="n">np</span><span class="o">.</span><span class="n">lib</span><span class="o">.</span><span class="n">format</span><span class="o">.</span><span class="n">write_array_header_1_0</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">header</span><span class="p">)</span>
-        <span class="k">for</span> <span class="n">arr</span> <span class="ow">in</span> <span class="n">fp_list</span><span class="p">:</span>
-            <span class="n">np</span><span class="o">.</span><span class="n">ascontiguousarray</span><span class="p">(</span><span class="n">arr</span><span class="p">)</span><span class="o">.</span><span class="n">tofile</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
 
 
 <span class="n">BufPath</span> <span class="o">=</span> <span class="n">Path</span>
@@ -704,6 +686,7 @@
         <span class="n">save_centroids</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">check_indices</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">dump_to_files_and_discard_tree</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+        <span class="n">compact_cluster_files</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">n_features</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span>
@@ -721,6 +704,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">save_tree</span> <span class="o">=</span> <span class="n">save_tree</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">save_centroids</span> <span class="o">=</span> <span class="n">save_centroids</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_dump_to_files_and_discard_tree</span> <span class="o">=</span> <span class="n">dump_to_files_and_discard_tree</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_compact_cluster_files</span> <span class="o">=</span> <span class="n">compact_cluster_files</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_tree</span><span class="p">:</span> <span class="n">BitBirch</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
     <span class="nd">@property</span>
@@ -776,13 +760,21 @@
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">save_centroids</span><span class="p">:</span>
             <span class="n">output</span> <span class="o">=</span> <span class="n">tree</span><span class="o">.</span><span class="n">get_centroids_mol_ids</span><span class="p">()</span>
-            <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">out_dir</span> <span class="o">/</span> <span class="s2">"clusters.pkl"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-                <span class="n">pickle</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">output</span><span class="p">[</span><span class="s2">"mol_ids"</span><span class="p">],</span> <span class="n">f</span><span class="p">)</span>
-            <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">out_dir</span> <span class="o">/</span> <span class="s2">"cluster-centroids-packed.pkl"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-                <span class="n">pickle</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">output</span><span class="p">[</span><span class="s2">"centroids"</span><span class="p">],</span> <span class="n">f</span><span class="p">)</span>
+            <span class="n">cluster_mol_ids</span> <span class="o">=</span> <span class="n">output</span><span class="p">[</span><span class="s2">"mol_ids"</span><span class="p">]</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compact_cluster_files</span><span class="p">:</span>
+                <span class="n">centroids_path</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">out_dir</span> <span class="o">/</span> <span class="s2">"cluster-centroids-packed.npy"</span>
+                <span class="n">_numpy_streaming_save</span><span class="p">(</span><span class="n">output</span><span class="p">[</span><span class="s2">"centroids"</span><span class="p">],</span> <span class="n">centroids_path</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">pkl_path</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">out_dir</span> <span class="o">/</span> <span class="s2">"cluster-centroids-packed.pkl"</span>
+                <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">pkl_path</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+                    <span class="n">pickle</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">output</span><span class="p">[</span><span class="s2">"centroids"</span><span class="p">],</span> <span class="n">f</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">cluster_mol_ids</span> <span class="o">=</span> <span class="n">tree</span><span class="o">.</span><span class="n">get_cluster_mol_ids</span><span class="p">()</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compact_cluster_files</span><span class="p">:</span>
+            <span class="n">_save_compact_clusters</span><span class="p">(</span><span class="n">cluster_mol_ids</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">out_dir</span><span class="p">,</span> <span class="s2">"cluster"</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">out_dir</span> <span class="o">/</span> <span class="s2">"clusters.pkl"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"wb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-                <span class="n">pickle</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">tree</span><span class="o">.</span><span class="n">get_cluster_mol_ids</span><span class="p">(),</span> <span class="n">f</span><span class="p">)</span>
+                <span class="n">pickle</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">cluster_mol_ids</span><span class="p">,</span> <span class="n">f</span><span class="p">)</span>
 
 
 <span class="c1"># Create a list of tuples of labels, file paths and start-end idxs</span>
@@ -828,6 +820,7 @@
     <span class="n">mp_context</span><span class="p">:</span> <span class="n">tp</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">save_tree</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">save_centroids</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">compact_cluster_files</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="c1"># Debug</span>
     <span class="n">max_fps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
@@ -945,6 +938,7 @@
     <span class="n">final_fn</span> <span class="o">=</span> <span class="n">_FinalTreeMergingRound</span><span class="p">(</span>
         <span class="n">save_tree</span><span class="o">=</span><span class="n">save_tree</span><span class="p">,</span>
         <span class="n">save_centroids</span><span class="o">=</span><span class="n">save_centroids</span><span class="p">,</span>
+        <span class="n">compact_cluster_files</span><span class="o">=</span><span class="n">compact_cluster_files</span><span class="p">,</span>
         <span class="n">merge_criterion</span><span class="o">=</span><span class="n">final_merge_criterion</span><span class="p">,</span>
         <span class="n">threshold</span><span class="o">=</span><span class="n">threshold</span> <span class="o">+</span> <span class="n">midsection_threshold_change</span><span class="p">,</span>
         <span class="o">**</span><span class="n">common_kwargs</span><span class="p">,</span>

@@ -38,7 +38,7 @@
   <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
 <link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
 
-    <script src="../../_static/documentation_options.js?v=fdbf175a"></script>
+    <script src="../../_static/documentation_options.js?v=aeadd66a"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../../_static/design-tabs.js?v=fcb327ea"></script>
@@ -382,7 +382,6 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">warnings</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">pickle</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">tp</span>
 
@@ -397,7 +396,12 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">sklearn.decomposition</span><span class="w"> </span><span class="kn">import</span> <span class="n">PCA</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">umap</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">bblean.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">batched</span><span class="p">,</span> <span class="n">_num_avail_cpus</span><span class="p">,</span> <span class="n">_has_files_or_valid_symlinks</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">bblean.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">batched</span><span class="p">,</span>
+    <span class="n">_num_avail_cpus</span><span class="p">,</span>
+    <span class="n">_has_files_or_valid_symlinks</span><span class="p">,</span>
+    <span class="n">_load_cluster_members</span><span class="p">,</span>
+<span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean.analysis</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClusterAnalysis</span><span class="p">,</span> <span class="n">cluster_analysis</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">bblean._config</span><span class="w"> </span><span class="kn">import</span> <span class="n">TSNE_SEED</span>
 
@@ -945,14 +949,13 @@
     <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="n">save</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="n">show</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">use_global</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">warn_nan</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">plt</span><span class="o">.</span><span class="n">Figure</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">plt</span><span class="o">.</span><span class="n">Axes</span><span class="p">,</span> <span class="o">...</span><span class="p">]]:</span>
-    <span class="k">if</span> <span class="n">clusters_path</span><span class="o">.</span><span class="n">is_dir</span><span class="p">():</span>
-        <span class="n">clusters_path</span> <span class="o">=</span> <span class="n">clusters_path</span> <span class="o">/</span> <span class="s2">"clusters.pkl"</span>
-    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">clusters_path</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-        <span class="n">clusters</span> <span class="o">=</span> <span class="n">pickle</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">f</span><span class="p">)</span>
+    <span class="n">clusters</span> <span class="o">=</span> <span class="n">_load_cluster_members</span><span class="p">(</span><span class="n">clusters_path</span><span class="p">,</span> <span class="n">use_global</span><span class="o">=</span><span class="n">use_global</span><span class="p">)</span>
+    <span class="n">clusters_dir</span> <span class="o">=</span> <span class="n">clusters_path</span> <span class="k">if</span> <span class="n">clusters_path</span><span class="o">.</span><span class="n">is_dir</span><span class="p">()</span> <span class="k">else</span> <span class="n">clusters_path</span><span class="o">.</span><span class="n">parent</span>
     <span class="k">if</span> <span class="n">fps_path</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">input_fps_path</span> <span class="o">=</span> <span class="n">clusters_path</span><span class="o">.</span><span class="n">parent</span> <span class="o">/</span> <span class="s2">"input-fps"</span>
+        <span class="n">input_fps_path</span> <span class="o">=</span> <span class="n">clusters_dir</span> <span class="o">/</span> <span class="s2">"input-fps"</span>
         <span class="k">if</span> <span class="n">input_fps_path</span><span class="o">.</span><span class="n">is_dir</span><span class="p">()</span> <span class="ow">and</span> <span class="n">_has_files_or_valid_symlinks</span><span class="p">(</span><span class="n">input_fps_path</span><span class="p">):</span>
             <span class="n">fps_path</span> <span class="o">=</span> <span class="n">input_fps_path</span>
         <span class="k">else</span><span class="p">:</span>
