@@ -1,6 +1,8 @@
 r"""Misc. utility functions"""
 
 import os
+import math
+import struct
 from pathlib import Path
 import itertools
 import typing as tp
@@ -11,6 +13,7 @@ import importlib
 
 import psutil
 import numpy as np
+from numpy.typing import NDArray, DTypeLike
 
 __all__ = [
     "batched",
@@ -134,3 +137,80 @@ def cpp_extensions_are_installed() -> bool:
         return True
     except ImportError:
         return False
+
+
+class _NpyStreamWriter:
+    r"""Write a ``.npy`` file chunk by chunk, without knowing its length beforehand
+
+    The header is written with room for any number of rows, and rewritten with the
+    actual shape on ``close()``. Chunks are concatenated along the first axis, each
+    must hold a whole number of rows of shape ``row_shape``. If an exception occurs
+    inside the ``with`` block the partial file is deleted.
+    """
+
+    def __init__(
+        self, path: Path | str, dtype: DTypeLike, row_shape: tp.Sequence[int] = ()
+    ) -> None:
+        self._path = Path(path)
+        self._dtype = np.dtype(dtype)
+        self._row_shape = tuple(row_shape)
+        self._row_size = math.prod(self._row_shape)
+        self._num_rows = 0
+        # Reserve space for the largest possible shape, padded like numpy (64 bytes)
+        max_header_dict = self._header_dict(10**19)
+        self._header_len = 64 * math.ceil((len(max_header_dict) + 11) / 64)
+        self._file = open(self._path, mode="wb")
+        self._file.write(self._header(0))
+
+    @property
+    def num_rows(self) -> int:
+        return self._num_rows
+
+    def _header_dict(self, num_rows: int) -> str:
+        descr = np.lib.format.dtype_to_descr(self._dtype)
+        shape = (num_rows,) + self._row_shape
+        return f"{{'descr': {descr!r}, 'fortran_order': False, 'shape': {shape!r}, }}"
+
+    def _header(self, num_rows: int) -> bytes:
+        # NPY format 1.0: magic, version, uint16 header length, padded dict, newline
+        body = self._header_dict(num_rows).ljust(self._header_len - 11) + "\n"
+        body_len = struct.pack("<H", len(body))
+        return np.lib.format.magic(1, 0) + body_len + body.encode("latin1")
+
+    def write(self, chunk: NDArray[tp.Any]) -> None:
+        arr = np.ascontiguousarray(chunk, dtype=self._dtype)
+        if arr.size % self._row_size:
+            raise ValueError(
+                f"Chunk does not hold whole rows of shape {self._row_shape}"
+            )
+        arr.tofile(self._file)
+        self._num_rows += arr.size // self._row_size
+
+    def close(self) -> None:
+        self._file.seek(0)
+        self._file.write(self._header(self._num_rows))
+        self._file.close()
+
+    def __enter__(self) -> "_NpyStreamWriter":
+        return self
+
+    def __exit__(self, exc_type: tp.Any, *args: tp.Any) -> None:
+        if exc_type is None:
+            self.close()
+            return
+        self._file.close()
+        self._path.unlink()
+
+
+# Save a list of numpy arrays into a single array in a streaming fashion, avoiding
+# stacking them in memory
+def _numpy_streaming_save(
+    fp_list: list[NDArray[np.integer]] | NDArray[np.integer], path: Path | str
+) -> None:
+    first_arr = np.asarray(fp_list[0])
+    path = Path(path)
+    if not path.suffix:
+        path = path.with_suffix(".npy")
+    with _NpyStreamWriter(path, first_arr.dtype, first_arr.shape) as writer:
+        for arr in fp_list:
+            writer.write(arr)

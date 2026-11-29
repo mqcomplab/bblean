@@ -24,7 +24,7 @@ Fine clusters are grouped into ``n_clusters`` coarse lists:
 Fine clusters are not split before seeding. A fine cluster seed larger than
 ``upper_bound_factor`` times the mean list size puts its list above the upper bound,
 so large fine clusters should be split beforehand (``split_large_clusters=True`` in
-``IVFIndex.from_bitbirch_clusters``).
+``bblean.ivf.build_index_dir``).
 """
 
 import math
@@ -35,7 +35,7 @@ from numpy.typing import NDArray
 
 from bblean.similarity import jt_sim_packed
 
-__all__ = ["heuristic_coarse_clustering"]
+__all__ = ["greedy_heuristic_clustering"]
 
 
 def _select_fine_cluster_seeds(
@@ -65,7 +65,7 @@ def _select_fine_cluster_seeds(
 
 # Although the original code defaults "splitting" in this case, seems like it may hurt a
 # little bit
-def heuristic_coarse_clustering(
+def greedy_heuristic_clustering(
     members: tp.Sequence[tp.Sequence[int]],
     centrals: NDArray[np.uint8],
     n_clusters: int,
@@ -167,7 +167,7 @@ def heuristic_coarse_clustering(
     # Fine cluster seeds are placed without checking the bounds, so lists may end up
     # outside them. The output is still a valid partition, but search over unbalanced
     # lists is more expensive. This is very likely unless large fine clusters are
-    # split beforehand (split_large_clusters=True in IVFIndex.from_bitbirch_clusters)
+    # split beforehand (split_large_clusters=True in ivf.build_index_dir)
     if enforce_bounds and (loads.min() < lower_bound or loads.max() > upper_bound):
         raise RuntimeError("Coarse-list sizes are outside of the bounds")
     return coarse_lists

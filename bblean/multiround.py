@@ -57,34 +57,16 @@ from pathlib import Path
 
 from rich.console import Console
 import numpy as np
-from numpy.typing import NDArray
 
 
 from bblean._console import get_console
 from bblean._timer import Timer
 from bblean._config import DEFAULTS
-from bblean.utils import batched
+from bblean.utils import batched, _numpy_streaming_save
 from bblean.bitbirch import BitBirch
 from bblean.fingerprints import _get_fps_file_num
 
 __all__ = ["run_multiround_bitbirch"]
-
-
-# Save a list of numpy arrays into a single array in a streaming fashion, avoiding
-# stacking them in memory
-def _numpy_streaming_save(
-    fp_list: list[NDArray[np.integer]] | NDArray[np.integer], path: Path | str
-) -> None:
-    first_arr = np.ascontiguousarray(fp_list[0])
-    header = np.lib.format.header_data_from_array_1_0(first_arr)
-    header["shape"] = (len(fp_list), len(first_arr))
-    path = Path(path)
-    if not path.suffix:
-        path = path.with_suffix(".npy")
-    with open(path, "wb") as f:
-        np.lib.format.write_array_header_1_0(f, header)
-        for arr in fp_list:
-            np.ascontiguousarray(arr).tofile(f)
 
 
 BufPath = Path

@@ -4,10 +4,9 @@ IVF is efficient search index for chemical fingerprints that uses BitBIRCH to pa
 the cluster space. Searches in this space use approximate nearest neighbors.
 """
 
-import pickle
+import json
 import warnings
 from pathlib import Path
-import typing_extensions as tpx
 import dataclasses
 import math
 import typing as tp
@@ -15,10 +14,16 @@ import numpy as np
 from numpy.typing import NDArray
 
 from bblean.bitbirch import BitBirch
-from bblean.heuristic_coarse_clustering import heuristic_coarse_clustering
-from bblean.smiles import load_smiles
+from bblean.greedy_heuristic_clustering import greedy_heuristic_clustering
+from bblean.smiles import iter_smiles_from_paths
+from bblean.utils import _NpyStreamWriter
 from bblean.similarity import jt_sim_packed, jt_isim_medoid, centroid_from_sum
 from bblean.fingerprints import pack_fingerprints, unpack_fingerprints
+
+# Fingerprints are unpacked in chunks of this many rows for direct reassignment
+_PREDICT_BATCH_SIZE = 16384
+
+_SEARCH_ROUTING_METHODS = ("coarse-cluster-medoid", "coarse-cluster-centroid")
 
 
 def _split_to_capacity(
@@ -56,16 +61,14 @@ def _calc_central(fps: NDArray[np.uint8], kind: str) -> NDArray[np.uint8]:
 
 
 def _split_large_clusters(
-    fps: NDArray[np.uint8],
+    packed_fps: NDArray[np.uint8],
     members: tp.Sequence[tp.Sequence[int]],
-    centrals: NDArray[np.uint8],
+    packed_centrals: NDArray[np.uint8],
     capacity: int,
-    central_kind: str = "centroid",
 ) -> tuple[list[list[int]], NDArray[np.uint8]]:
-    r"""Bisect clusters larger than capacity, recomputing centrals of the pieces
+    r"""Bisect clusters larger than capacity, the pieces get centroids as centrals
 
-    ``fps`` and ``centrals`` must be packed. The centrals of the pieces are of
-    ``central_kind`` ('centroid' or 'medoid').
+    ``fps`` and ``centrals`` must be packed.
     """
     new_members = []
     new_centrals = []
@@ -73,11 +76,11 @@ def _split_large_clusters(
         rows = np.sort(np.asarray(cluster, dtype=np.int64))
         if len(rows) <= capacity:
             new_members.append(rows.tolist())
-            new_centrals.append(centrals[i])
+            new_centrals.append(packed_centrals[i])
             continue
-        for part in _split_to_capacity(fps, rows, capacity):
+        for part in _split_to_capacity(packed_fps, rows, capacity):
             new_members.append(part.tolist())
-            new_centrals.append(_calc_central(fps[part], central_kind))
+            new_centrals.append(_calc_central(packed_fps[part], "centroid"))
     return new_members, np.vstack(new_centrals)
 
 
@@ -103,196 +106,280 @@ class SearchResult:
         return f"{out})"
 
 
+def _write_smiles_bytes_and_offsets_in_chunks(
+    idx_dir: Path,
+    smiles_files: tp.Sequence[Path],
+    num_smiles: int,
+    chunk_size: int = 65536,
+) -> None:
+    r"""Write smiles as utf-8 bytes plus offsets, without loading them all"""
+    with (
+        _NpyStreamWriter(idx_dir / "global-cluster-smiles.npy", np.uint8) as bytes_w,
+        _NpyStreamWriter(
+            idx_dir / "global-cluster-smiles-offsets.npy", np.int64
+        ) as offsets_w,
+    ):
+        offsets_w.write(np.zeros(1, dtype=np.int64))
+        position = 0
+        encoded_chunk: list[bytes] = []
+        ends_chunk: list[int] = []
+        for smi in iter_smiles_from_paths(smiles_files):
+            encoded = smi.strip().encode("utf-8")
+            position += len(encoded)
+            encoded_chunk.append(encoded)
+            ends_chunk.append(position)
+            if len(ends_chunk) == chunk_size:
+                bytes_w.write(np.frombuffer(b"".join(encoded_chunk), dtype=np.uint8))
+                offsets_w.write(np.array(ends_chunk, dtype=np.int64))
+                encoded_chunk = []
+                ends_chunk = []
+        bytes_w.write(np.frombuffer(b"".join(encoded_chunk), dtype=np.uint8))
+        offsets_w.write(np.array(ends_chunk, dtype=np.int64))
+        if offsets_w.num_rows - 1 != num_smiles:
+            raise ValueError(
+                f"Num. smiles ({offsets_w.num_rows - 1}) differs from the num. "
+                f" fingerprints ({num_smiles})"
+            )
+
+
+def _write_coarse_cluster_ordered_fps(
+    fps: NDArray[np.uint8], mol_ids: tp.Sequence[list[int]], path: Path
+) -> None:
+    r"""Write fps reordered so each coarse cluster is contiguous, one at a time"""
+    out = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint8, shape=fps.shape)
+    start = 0
+    for rows in mol_ids:
+        out[start : start + len(rows)] = fps[rows]
+        start += len(rows)
+    out.flush()
+    del out
+
+
+def build_index_dir(
+    idx_dir: Path,
+    members: tp.Sequence[list[int]],
+    fine_cluster_centrals: NDArray[np.uint8],
+    fps: NDArray[np.uint8],
+    smiles_files: tp.Sequence[Path] = (),
+    n_clusters: int | None = None,
+    input_is_packed: bool = True,
+    n_features: int | None = None,
+    sort: bool = True,
+    direct_reassignment: bool = False,
+    split_large_clusters: bool = False,
+    search_routing_method: str = "coarse-cluster-medoid",
+    method: str = "kmeans-weighted-normalized",
+    random_state: int | None = 42,
+    **method_kwargs: tp.Any,
+) -> None:
+    r"""Build an IVF index from bitbirch clusters into ``idx_dir``
+
+    Nothing is returned, open the index for searching with ``IVFIndex(idx_dir)``.
+    ``fps`` may be memory-mapped, the coarse-cluster-ordered fps are written one
+    coarse cluster at a time. ``smiles_files`` (``*.smi``, in the same order as
+    ``fps``) are optional, if given search results include smiles.
+
+    ``fine_cluster_centrals`` are the representatives of the fine clusters (e.g. the
+    BitBirch centroids), one per element of ``members``, in the same packing as
+    ``fps``. If ``split_large_clusters`` is True, fine clusters with more than
+    ``ceil(N / n_clusters)`` members are bisected before the coarse clustering.
+    ``random_state`` is only used by the k-means methods. ``search_routing_method``
+    selects the representative of each coarse cluster used to route queries,
+    'coarse-cluster-medoid' or 'coarse-cluster-centroid'. It is saved to
+    ``search-routing-method.json`` in ``idx_dir``.
+    """
+    idx_dir = Path(idx_dir)
+    idx_dir.mkdir(parents=True, exist_ok=True)
+    num_clustered = sum(len(m) for m in members)
+    if len(fps) != num_clustered:
+        raise ValueError(
+            f"Number of fingerprints ({len(fps)}) differs from the number of"
+            f" clustered molecules ({num_clustered})"
+        )
+    # Rough recall order:
+    # kmeans-weighted-normalized > greedy-heuristic ~ kmeans-weighted
+    #   > kmeans-normalized ~ agglomerative > kmeans
+    # Agglomerative can't be weighted by fine cluster size (sklearn's
+    # AgglomerativeClustering has no sample_weight), which makes it worse.
+    # split_large_clusters partly compensates for the lack of weights in unweighted
+    # methods, in weighted methods it mostly has no effect, or slightly worsens
+    # results
+    if search_routing_method not in _SEARCH_ROUTING_METHODS:
+        raise ValueError(
+            "search_routing_method must be 'coarse-cluster-medoid'"
+            " or 'coarse-cluster-centroid'"
+        )
+    n_samples = fps.shape[0]
+    if n_clusters is None:
+        n_clusters = max(math.ceil(math.sqrt(n_samples)), 1)
+    if n_clusters is not None and n_clusters <= 0:
+        raise ValueError("n_clusters must be a positive integer or None")
+    # Smiles are written before the build, so a mismatch fails early
+    if smiles_files:
+        _write_smiles_bytes_and_offsets_in_chunks(idx_dir, smiles_files, n_samples)
+
+    fps = fps.astype(np.uint8, copy=False)
+    if not input_is_packed:
+        n_features = fps.shape[1]
+        fps = pack_fingerprints(fps)
+        fine_cluster_centrals = pack_fingerprints(fine_cluster_centrals)
+
+    if split_large_clusters:
+        capacity = math.ceil(n_samples / n_clusters)
+        members, fine_cluster_centrals = _split_large_clusters(
+            fps, members, fine_cluster_centrals, capacity
+        )
+
+    if method == "greedy-heuristic":
+        if direct_reassignment:
+            raise ValueError(
+                "direct_reassignment is not supported by 'greedy-heuristic'"
+            )
+        mol_ids = greedy_heuristic_clustering(
+            members, fine_cluster_centrals, n_clusters
+        )
+    else:
+        unpacked_fine_cluster_centrals = unpack_fingerprints(
+            fine_cluster_centrals, n_features
+        )
+        method_is_weighted = method in (
+            "kmeans-weighted",
+            "kmeans-weighted-normalized",
+        )
+        base_method = method.replace("-weighted", "")
+        if base_method.startswith("kmeans"):
+            method_kwargs["random_state"] = random_state
+        predictor = BitBirch._global_clustering_predictor(
+            unpacked_fine_cluster_centrals,
+            n_clusters,
+            method=base_method,
+            input_is_packed=False,
+            **method_kwargs,
+        )
+        # This is the bottleneck for building this index
+        # K-means is feasible, agglomerative is extremely expensive
+        # In this case there is no need to add 1 either in either case
+        fit_kwargs = {}
+        if method_is_weighted:
+            # Normalized k-means is a pipeline, the weights go to its kmeans step
+            if base_method == "kmeans-normalized":
+                weight_key = "kmeans__sample_weight"
+            else:
+                weight_key = "sample_weight"
+            sizes = np.array([len(m) for m in members], dtype=np.float64)
+            fit_kwargs[weight_key] = sizes
+        if direct_reassignment:
+            if base_method == "agglomerative":
+                raise ValueError(
+                    "direct_reassignment is not supported by 'agglomerative'"
+                )
+            warnings.warn(
+                "direct_reassignment is very expensive, it constitutes another full"
+                " cluster assignment round over all fingerprints."
+                " It should only be used for debugging",
+                stacklevel=2,
+            )
+            # Direct reassignment reassigns the fingerprints directly using the
+            # predictor instead of indirectly reassigning using the central labels
+            predictor.fit(unpacked_fine_cluster_centrals, **fit_kwargs)
+            label_chunks = []
+            for start in range(0, n_samples, _PREDICT_BATCH_SIZE):
+                fps_chunk = fps[start : start + _PREDICT_BATCH_SIZE]
+                unpacked_chunk = unpack_fingerprints(fps_chunk, n_features)
+                label_chunks.append(predictor.predict(unpacked_chunk))
+            labels = np.concatenate(label_chunks)
+            mol_ids = [(labels == i).nonzero()[0].tolist() for i in range(n_clusters)]
+        else:
+            labels = predictor.fit_predict(unpacked_fine_cluster_centrals, **fit_kwargs)
+            num_centrals = len(unpacked_fine_cluster_centrals)
+            n_clusters = n_clusters if num_centrals > n_clusters else num_centrals
+            mol_ids = BitBirch._new_ids_from_labels(members, labels, n_clusters)
+
+    if sort:
+        mol_ids.sort(key=lambda x: len(x), reverse=True)
+    coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
+    coarse_cluster_centrals = np.vstack(
+        [_calc_central(fps[m], coarse_central_kind) for m in mol_ids]
+    )
+    coarse_cluster_sizes = [len(m) for m in mol_ids]
+    coarse_cluster_offsets = np.concatenate([[0], np.cumsum(coarse_cluster_sizes)])
+    original_fp_idxs = np.concatenate([np.asarray(m, dtype=np.int64) for m in mol_ids])
+    _write_coarse_cluster_ordered_fps(
+        fps, mol_ids, idx_dir / "global-cluster-fps-packed.npy"
+    )
+    np.save(
+        idx_dir / "global-cluster-centrals-packed.npy",
+        coarse_cluster_centrals,
+    )
+    np.save(
+        idx_dir / "global-cluster-offsets.npy", coarse_cluster_offsets.astype(np.int64)
+    )
+    np.save(idx_dir / "global-cluster-original-fp-idxs.npy", original_fp_idxs)
+    with open(idx_dir / "search-routing-method.json", mode="wt", encoding="utf-8") as f:
+        json.dump({"search_routing_method": search_routing_method}, f)
+
+
 class IVFIndex:
     r"""
     Inverted File (IVF) index for efficient similarity search of chemical fingerprints.
 
-    The index uses BitBIRCH clustering to partition fingerprints into clusters,
-    then at query time, only the most relevant clusters are searched, providing
-    a significant speedup over exhaustive search.
+    Opens an index dir written by ``build_index_dir``, all arrays except the coarse
+    cluster centrals and offsets are memory-mapped.
+
+    Fingerprints are stored **reordered** so each coarse cluster is a contiguous block
+    (``coarse_cluster_offsets``), ``original_fp_idxs`` maps them back to their
+    original indices.
     """
 
-    def __init__(
-        self,
-        medoids_packed: NDArray[np.uint8],
-        members: tp.Sequence[list[int]],
-        fps: NDArray[np.uint8],
-        smiles: tp.Sequence[str] | NDArray[np.str_] = (),
-        input_is_packed: bool = True,
-        n_features: int | None = None,
-    ):
-        # Build directly from global clusters
-        self._medoids_packed = medoids_packed
-        self._members = list(members)
-        fps = fps.astype(np.uint8, copy=False)
-        if not input_is_packed:
-            fps = pack_fingerprints(fps)
-        self._packed_fps = fps
-        self._smiles = np.asarray(smiles, dtype=np.str_)
-
-    @classmethod
-    def from_dir(cls, idx_path: Path) -> tpx.Self:
-        global_cluster_medoids_path = idx_path / "global-cluster-medoids-packed.npy"
-        global_clusters_path = idx_path / "global-clusters.pkl"
-        if (idx_path / "merged-fps").is_dir():
-            fps_paths = sorted((idx_path / "merged-fps").glob("*.npy"))
-        else:
-            fps_paths = sorted((idx_path / "input-fps").glob("*.npy"))
-        if len(fps_paths) > 1:
-            raise ValueError("Currently only a single fp file is supported")
-        fps_path = fps_paths[0]
-        smiles_files = sorted((idx_path / "input-smiles").glob("*.smi"))
-        with open(global_clusters_path, "rb") as f:
-            members = pickle.load(f)
-        medoids_packed = np.load(global_cluster_medoids_path)
-        fps = np.load(fps_path)
-        return cls(medoids_packed, members, fps, load_smiles(smiles_files))
-
-    @classmethod
-    def from_bitbirch_clusters(
-        cls,
-        members: tp.Sequence[list[int]],
-        centrals: NDArray[np.uint8] | str,
-        fps: NDArray[np.uint8],
-        smiles: tp.Sequence[str] | NDArray[np.str_] = (),
-        method: str = "kmeans-weighted-normalized",
-        n_clusters: int | None = None,
-        input_is_packed: bool = True,
-        n_features: int | None = None,
-        sort: bool = True,
-        direct_reassignment: bool = False,
-        split_large_clusters: bool = False,
-        random_state: int | None = 42,
-        **method_kwargs: tp.Any,
-    ) -> tpx.Self:
-        """Build the IVF index from bitbirch clusters
-
-        ``centrals`` are the representatives of the fine clusters, either an array
-        (e.g. the BitBirch centroids), or 'centroid' or 'medoid' to compute them from
-        ``fps``. If ``split_large_clusters`` is True, fine clusters with more than
-        ``ceil(N / n_clusters)`` members are bisected before the coarse clustering.
-        ``random_state`` is only used by the k-means methods.
-        """
-        # Rough recall order:
-        # kmeans-weighted-normalized > heuristic ~ kmeans-weighted
-        #   > kmeans-normalized ~ agglomerative > kmeans
-        # Agglomerative can't be weighted by fine cluster size (sklearn's
-        # AgglomerativeClustering has no sample_weight), which makes it worse.
-        # split_large_clusters partly compensates for the lack of weights in unweighted
-        # methods, in weighted methods it mostly has no effect, or slightly worsens
-        # results
-        n_samples = fps.shape[0]
-        if n_clusters is None:
-            n_clusters = max(math.ceil(math.sqrt(n_samples)), 1)
-        if n_clusters is not None and n_clusters <= 0:
-            raise ValueError("n_clusters must be a positive integer or None")
-
-        fps = fps.astype(np.uint8, copy=False)
-        if not input_is_packed:
-            n_features = fps.shape[1]
-            fps = pack_fingerprints(fps)
-            if not isinstance(centrals, str):
-                centrals = pack_fingerprints(centrals)
-
-        if isinstance(centrals, str):
-            central_kind = centrals
-            if central_kind not in ("centroid", "medoid"):
-                raise ValueError("centrals must be an array, 'centroid' or 'medoid'")
-            if central_kind == "medoid":
-                warnings.warn(
-                    "Using medoids as centrals can be very computationally costly,"
-                    " and the gains in recall are small",
-                    stacklevel=2,
-                )
-            centrals = np.vstack([_calc_central(fps[m], central_kind) for m in members])
-        else:
-            central_kind = "centroid"
-
-        if split_large_clusters:
-            capacity = math.ceil(n_samples / n_clusters)
-            members, centrals = _split_large_clusters(
-                fps, members, centrals, capacity, central_kind
+    def __init__(self, idx_dir: Path) -> None:
+        idx_dir = Path(idx_dir)
+        routing_path = idx_dir / "search-routing-method.json"
+        with open(routing_path, mode="rt", encoding="utf-8") as f:
+            search_routing_method = json.load(f)["search_routing_method"]
+        if search_routing_method not in _SEARCH_ROUTING_METHODS:
+            raise ValueError(
+                f"Unsupported search routing method '{search_routing_method}' in"
+                f" {routing_path}, supported: {', '.join(_SEARCH_ROUTING_METHODS)}"
             )
-
-        unpacked_fps = unpack_fingerprints(fps, n_features)
-        if method == "heuristic":
-            if direct_reassignment:
-                raise ValueError("direct_reassignment is not supported by 'heuristic'")
-            mol_ids = heuristic_coarse_clustering(members, centrals, n_clusters)
-        else:
-            unpacked_centrals = unpack_fingerprints(centrals, n_features)
-            method_is_weighted = method in (
-                "kmeans-weighted",
-                "kmeans-weighted-normalized",
-            )
-            base_method = method.replace("-weighted", "")
-            if base_method.startswith("kmeans"):
-                method_kwargs["random_state"] = random_state
-            predictor = BitBirch._global_clustering_predictor(
-                unpacked_centrals,
-                n_clusters,
-                method=base_method,
-                input_is_packed=False,
-                **method_kwargs,
-            )
-            # This is the bottleneck for building this index
-            # K-means is feasible, agglomerative is extremely expensive
-            # In this case there is no need to add 1 either in either case
-            fit_kwargs = {}
-            if method_is_weighted:
-                # Normalized k-means is a pipeline, the weights go to its kmeans step
-                if base_method == "kmeans-normalized":
-                    weight_key = "kmeans__sample_weight"
-                else:
-                    weight_key = "sample_weight"
-                sizes = np.array([len(m) for m in members], dtype=np.float64)
-                fit_kwargs[weight_key] = sizes
-            if direct_reassignment:
-                if base_method == "agglomerative":
-                    raise ValueError(
-                        "direct_reassignment is not supported by 'agglomerative'"
-                    )
-                # Direct reassignment reassigns the fingerprints directly using the
-                # predictor instead of indirectly reassigning using the central labels
-                predictor.fit(unpacked_centrals, **fit_kwargs)
-                labels = predictor.predict(unpacked_fps)
-                mol_ids = [
-                    (labels == i).nonzero()[0].tolist() for i in range(n_clusters)
-                ]
-            else:
-                labels = predictor.fit_predict(unpacked_centrals, **fit_kwargs)
-                num_centrals = len(unpacked_centrals)
-                n_clusters = n_clusters if num_centrals > n_clusters else num_centrals
-                mol_ids = BitBirch._new_ids_from_labels(members, labels, n_clusters)
-
-        if sort:
-            mol_ids.sort(key=lambda x: len(x), reverse=True)
-        _, medoids = BitBirch._unpacked_medoids_from_members(
-            unpacked_fps, mol_ids, input_is_packed=False
+        self._search_routing_method = search_routing_method
+        self._centrals_packed = np.load(idx_dir / "global-cluster-centrals-packed.npy")
+        self._coarse_cluster_ordered_fps = np.load(
+            idx_dir / "global-cluster-fps-packed.npy", mmap_mode="r"
         )
-        return cls(pack_fingerprints(medoids), mol_ids, fps, smiles)
+        self._coarse_cluster_offsets = np.load(idx_dir / "global-cluster-offsets.npy")
+        self._original_fp_idxs = np.load(
+            idx_dir / "global-cluster-original-fp-idxs.npy", mmap_mode="r"
+        )
+        # SMILES of fingerprint i: smiles_bytes[smiles_offsets[i]:smiles_offsets[i+1]]
+        self._smiles_bytes = None
+        self._smiles_offsets = None
+        smiles_bytes_path = idx_dir / "global-cluster-smiles.npy"
+        if smiles_bytes_path.is_file():
+            self._smiles_bytes = np.load(smiles_bytes_path, mmap_mode="r")
+            self._smiles_offsets = np.load(
+                idx_dir / "global-cluster-smiles-offsets.npy", mmap_mode="r"
+            )
 
-    def _find_candidate_idxs(
+    @property
+    def search_routing_method(self) -> str:
+        return self._search_routing_method
+
+    @property
+    def members(self) -> list[list[int]]:
+        r"""Original fingerprint indices of each coarse cluster"""
+        offsets = self._coarse_cluster_offsets
+        return [
+            self._original_fp_idxs[offsets[j] : offsets[j + 1]].tolist()
+            for j in range(len(offsets) - 1)
+        ]
+
+    def _select_coarse_clusters(
         self, query_fp_packed: NDArray[np.uint8], n_probe: int
     ) -> NDArray[np.int64]:
-        """
-        Find the n_probe nearest clusters to the query fingerprint.
-
-        Args:
-            query_fp: Query fingerprint (numpy array or RDKit ExplicitBitVect)
-            n_probe: Number of clusters to return
-
-        Returns:
-            list of cluster IDs, sorted by similarity to query
-        """
-        similarities = jt_sim_packed(self._medoids_packed, query_fp_packed)
-        # Get indices of top n_probe most similar medoids, limiting to avail clusters
-        n_probe = min(n_probe, len(self._medoids_packed))
-        top_indices = np.argsort(similarities)[-n_probe:]
-        candidates = []
-        for idx in top_indices:
-            candidates.extend(self._members[idx])
-        return np.array(candidates)
+        r"""Indices of the n_probe coarse clusters whose centrals are most similar"""
+        similarities = jt_sim_packed(self._centrals_packed, query_fp_packed)
+        n_probe = min(n_probe, len(self._centrals_packed))
+        return np.argpartition(similarities, -n_probe)[-n_probe:]
 
     def search(
         self,
@@ -329,8 +416,18 @@ class IVFIndex:
         if not input_is_packed:
             query_fp = pack_fingerprints(query_fp)
 
-        candidates = self._find_candidate_idxs(query_fp, n_probe)
-        similarities = jt_sim_packed(self._packed_fps[candidates], query_fp)
+        offsets = self._coarse_cluster_offsets
+        sim_chunks = []
+        id_chunks = []
+        for j in self._select_coarse_clusters(query_fp, n_probe):
+            lo = offsets[j]
+            hi = offsets[j + 1]
+            sim_chunks.append(
+                jt_sim_packed(self._coarse_cluster_ordered_fps[lo:hi], query_fp)
+            )
+            id_chunks.append(self._original_fp_idxs[lo:hi])
+        similarities = np.concatenate(sim_chunks)
+        candidates = np.concatenate(id_chunks)
 
         # Apply threshold filter
         if threshold > 0.0:
@@ -338,11 +435,19 @@ class IVFIndex:
             similarities = similarities[is_selected]
             candidates = candidates[is_selected]
 
-        # Sort by similarity (descending) and prepare results
-        sorted_indices = np.argsort(similarities)[::-1][:k]
+        # Partial sort, only the top k are fully sorted (descending)
+        k = min(k, len(similarities))
+        if k == 0:
+            return []
+        top_idxs = np.argpartition(similarities, -k)[-k:]
+        top_idxs = top_idxs[np.argsort(similarities[top_idxs])[::-1]]
         results = []
-        for idx in sorted_indices:
+        for idx in top_idxs:
             fp_idx = candidates[idx].item()
-            smi = self._smiles[fp_idx].strip() if self._smiles.size > 0 else None
+            smi = None
+            if self._smiles_bytes is not None and self._smiles_offsets is not None:
+                lo = self._smiles_offsets[fp_idx]
+                hi = self._smiles_offsets[fp_idx + 1]
+                smi = self._smiles_bytes[lo:hi].tobytes().decode("utf-8")
             results.append(SearchResult(fp_idx, similarities[idx].item(), smi))
         return results

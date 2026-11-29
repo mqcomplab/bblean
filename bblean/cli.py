@@ -7,6 +7,7 @@ import typing as tp
 import math
 import shutil
 import sys
+import tempfile
 import pickle
 import multiprocessing as mp
 import multiprocessing.shared_memory as shmem
@@ -2197,7 +2198,7 @@ def _query_idx(
     from bblean.ivf import IVFIndex
 
     console = get_console()
-    index = IVFIndex.from_dir(idx_path)
+    index = IVFIndex(idx_path)
     query_fp = fps_from_smiles([query], kind=fp_kind, n_features=n_features, pack=True)[
         0
     ]
@@ -2223,6 +2224,26 @@ def _get_centroids_and_clusters_paths(clusters_path: Path) -> tuple[Path, Path]:
             " This limitation may be lifted in the future"
         )
     return clusters_path, centroids_path
+
+
+def _merge_fps_files_in_chunks(
+    fps_files: list[Path], out_file: Path, chunk_size: int = 65536
+) -> None:
+    r"""Concatenate packed fps files into a single .npy file, in chunks"""
+    import numpy as np
+
+    arrays = [np.load(f, mmap_mode="r") for f in fps_files]
+    num_rows = sum(len(a) for a in arrays)
+    shape = (num_rows, arrays[0].shape[1])
+    out = np.lib.format.open_memmap(out_file, mode="w+", dtype=np.uint8, shape=shape)
+    start = 0
+    for a in arrays:
+        for chunk_start in range(0, len(a), chunk_size):
+            chunk = a[chunk_start : chunk_start + chunk_size]
+            out[start : start + len(chunk)] = chunk
+            start += len(chunk)
+    out.flush()
+    del out
 
 
 @app.command("build-idx", hidden=True)
@@ -2267,8 +2288,19 @@ def _build_idx(
     ] = False,
     centrals: Annotated[
         str,
-        Option("--centrals", help="Fine cluster representatives: centroid|medoid"),
+        Option(
+            "--fine-cluster-centrals",
+            help="Fine cluster representatives: centroid|medoid",
+        ),
     ] = "centroid",
+    search_routing_method: Annotated[
+        str,
+        Option(
+            "--search-routing-method",
+            help="Coarse cluster representatives used to route queries:"
+            " coarse-cluster-medoid|coarse-cluster-centroid",
+        ),
+    ] = "coarse-cluster-medoid",
     verbose: Annotated[
         bool,
         Option("--verbose/--no-verbose"),
@@ -2276,11 +2308,13 @@ def _build_idx(
 ) -> None:
     import numpy as np
     from bblean.utils import _has_files_or_valid_symlinks
-    from bblean.ivf import IVFIndex
+    from bblean.ivf import IVFIndex, build_index_dir, _calc_central
 
     from bblean._console import get_console
 
     console = get_console(silent=not verbose)
+    if centrals not in ("centroid", "medoid"):
+        raise ValueError("--centrals must be 'centroid' or 'medoid'")
     clusters_path, centroids_path = _get_centroids_and_clusters_paths(clusters_path)
     with open(clusters_path, mode="rb") as f:
         cluster_members = pickle.load(f)
@@ -2304,17 +2338,6 @@ def _build_idx(
     else:
         raise ValueError("Fingerprints are required to build the index")
 
-    if len(fps_files) > 1:
-        with console.status(
-            "[italic]Merging fingerprint files for IVF index...[/italic]",
-            spinner="dots",
-        ):
-            merged_fps_path = clusters_path.parent / "merged-fps"
-            _merge_fps(fps_path, merged_fps_path)
-            fps_files = sorted(merged_fps_path.glob("*.npy"))
-            assert len(fps_files) == 1
-            symlink_fps = False
-
     inferred_smiles_path = clusters_path.parent / "input-smiles"
     if smiles_path is not None:
         if inferred_smiles_path.is_dir():
@@ -2323,42 +2346,66 @@ def _build_idx(
             smiles_files = sorted(smiles_path.glob("*.smi"))
         else:
             smiles_files = [smiles_path]
+    elif inferred_smiles_path.is_dir() and _has_files_or_valid_symlinks(
+        inferred_smiles_path
+    ):
+        smiles_files = sorted(inferred_smiles_path.glob("*.smi"))
     else:
-        if not (
-            inferred_smiles_path.is_dir()
-            and _has_files_or_valid_symlinks(inferred_smiles_path)
-        ):
-            msg = "Smiles won't be returned when searching index, please use --smiles"
-            warnings.warn(msg)
+        smiles_files = []
+        msg = "Smiles won't be returned when searching index, please use --smiles"
+        warnings.warn(msg)
 
-    fps = np.load(fps_files[0])  # packed
+    # Multiple fps files are merged into a temporary file, deleted after the build
+    with tempfile.TemporaryDirectory(dir=clusters_path.parent) as tmp_dir:
+        if len(fps_files) > 1:
+            merged_fps_file = Path(tmp_dir) / "merged-fps.npy"
+            with console.status(
+                "[italic]Merging fingerprint files for IVF index...[/italic]",
+                spinner="dots",
+            ):
+                _merge_fps_files_in_chunks(fps_files, merged_fps_file)
+            fps = np.load(merged_fps_file, mmap_mode="r")  # packed
+        else:
+            fps = np.load(fps_files[0], mmap_mode="r")  # packed
 
-    with console.status("[italic]Building IVF index...[/italic]", spinner="dots"):
-        # Build with no smiles, since we don't need to search anyting yet
-        index = IVFIndex.from_bitbirch_clusters(
-            cluster_members,
-            centroids_packed if centrals == "centroid" else centrals,
-            fps,
-            (),
-            method,
-            n_clusters,
-            input_is_packed=True,
-            sort=True,
-            direct_reassignment=direct_reassignment,
-            split_large_clusters=split_large_clusters,
-        )
+        if centrals == "medoid":
+            warnings.warn(
+                "Using medoids as fine cluster centrals can be very computationally"
+                " costly, and the gains in recall are small",
+                stacklevel=2,
+            )
+            with console.status(
+                "[italic]Calculating medoids for IVF index...[/italic]",
+                spinner="dots",
+            ):
+                fine_cluster_centrals = np.vstack(
+                    [_calc_central(fps[m], "medoid") for m in cluster_members]
+                )
+        else:
+            fine_cluster_centrals = centroids_packed
+
+        with console.status("[italic]Building IVF index...[/italic]", spinner="dots"):
+            build_index_dir(
+                clusters_path.parent,
+                cluster_members,
+                fine_cluster_centrals,
+                fps,
+                smiles_files,
+                n_clusters=n_clusters,
+                method=method,
+                input_is_packed=True,
+                sort=True,
+                direct_reassignment=direct_reassignment,
+                split_large_clusters=split_large_clusters,
+                search_routing_method=search_routing_method,
+            )
+        del fps
 
     with console.status("[italic]Saving global clusters...[/italic]", spinner="dots"):
-        global_cluster_medoids_path = (
-            clusters_path.parent / "global-cluster-medoids-packed.npy"
-        )
-        np.save(
-            global_cluster_medoids_path,
-            index._medoids_packed,
-        )
+        # Used by the plotting commands with --global
         global_clusters_path = clusters_path.parent / "global-clusters.pkl"
         with open(global_clusters_path, mode="wb") as f:
-            pickle.dump(index._members, f)
+            pickle.dump(IVFIndex(clusters_path.parent).members, f)
         if symlink_fps:
             inferred_fps_path.mkdir()
             for file in fps_files:
