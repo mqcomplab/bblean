@@ -1577,6 +1577,8 @@ class BitBirch:
         # Lazy import because sklearn is very heavy
         from sklearn.cluster import KMeans, AgglomerativeClustering
         from sklearn.exceptions import ConvergenceWarning
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import Normalizer
 
         if input_is_packed:
             centrals = _unpack_fingerprints(centrals, n_features)
@@ -1591,8 +1593,10 @@ class BitBirch:
             n_clusters = num_centrals
 
         if method == "kmeans-normalized":
-            centrals = centrals / np.linalg.norm(centrals, axis=1, keepdims=True)
-        if method in ["kmeans", "kmeans-normalized"]:
+            predictor = make_pipeline(
+                Normalizer(), KMeans(n_clusters=n_clusters, **method_kwargs)
+            )
+        elif method == "kmeans":
             predictor = KMeans(n_clusters=n_clusters, **method_kwargs)
         elif method == "agglomerative":
             predictor = AgglomerativeClustering(n_clusters=n_clusters, **method_kwargs)

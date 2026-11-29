@@ -1308,7 +1308,7 @@ def _run(
     idx_method: Annotated[
         str,
         Option("--idx-method", hidden=True),
-    ] = "kmeans",
+    ] = "kmeans-weighted-normalized",
     idx_n_clusters: Annotated[
         int | None,
         Option("--n-clusters", hidden=True),
@@ -1675,7 +1675,7 @@ def _multiround(
     idx_method: Annotated[
         str,
         Option("--idx-method", hidden=True),
-    ] = "kmeans",
+    ] = "kmeans-weighted-normalized",
     idx_n_clusters: Annotated[
         int | None,
         Option("--n-clusters", hidden=True),
@@ -2252,7 +2252,7 @@ def _build_idx(
     method: Annotated[
         str,
         Option("--method"),
-    ] = "kmeans",
+    ] = "kmeans-weighted-normalized",
     n_clusters: Annotated[
         int | None,
         Option("--n-clusters"),
@@ -2261,6 +2261,14 @@ def _build_idx(
         bool,
         Option("-d/-D", "--direct-reassignment/--no-direct-reassignment"),
     ] = False,
+    split_large_clusters: Annotated[
+        bool,
+        Option("--split-large-clusters/--no-split-large-clusters"),
+    ] = False,
+    centrals: Annotated[
+        str,
+        Option("--centrals", help="Fine cluster representatives: centroid|medoid"),
+    ] = "centroid",
     verbose: Annotated[
         bool,
         Option("--verbose/--no-verbose"),
@@ -2324,13 +2332,12 @@ def _build_idx(
             warnings.warn(msg)
 
     fps = np.load(fps_files[0])  # packed
-    kwargs = {"random_state": 42} if method.startswith("kmeans") else {}
 
     with console.status("[italic]Building IVF index...[/italic]", spinner="dots"):
         # Build with no smiles, since we don't need to search anyting yet
         index = IVFIndex.from_bitbirch_clusters(
             cluster_members,
-            centroids_packed,
+            centroids_packed if centrals == "centroid" else centrals,
             fps,
             (),
             method,
@@ -2338,7 +2345,7 @@ def _build_idx(
             input_is_packed=True,
             sort=True,
             direct_reassignment=direct_reassignment,
-            **kwargs,
+            split_large_clusters=split_large_clusters,
         )
 
     with console.status("[italic]Saving global clusters...[/italic]", spinner="dots"):
