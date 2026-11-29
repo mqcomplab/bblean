@@ -129,9 +129,7 @@ def _py_calc_query_candidates_and_sims_compact(
         gaps_cumsum = np.concatenate([[0], np.cumsum(gaps)])
         row_starts = np.cumsum(popcounts) - popcounts
         # Positions are the cumsum of the gaps since the start of each row, minus 1
-        positions = (
-            gaps_cumsum[1:] - np.repeat(gaps_cumsum[row_starts], popcounts) - 1
-        )
+        positions = gaps_cumsum[1:] - np.repeat(gaps_cumsum[row_starts], popcounts) - 1
         row_of_each_position = np.repeat(np.arange(hi - lo), popcounts)
         intersections = np.bincount(
             row_of_each_position, weights=query_bits[positions], minlength=hi - lo
@@ -152,9 +150,7 @@ _calc_query_candidates_and_sims_compact: tp.Callable[
 if _env_var_is_on("BITBIRCH_NO_EXTENSIONS"):
     _calc_coarse_cluster_summary_scores = _py_calc_coarse_cluster_summary_scores
     _calc_query_candidates_and_sims = _py_calc_query_candidates_and_sims
-    _calc_query_candidates_and_sims_compact = (
-        _py_calc_query_candidates_and_sims_compact
-    )
+    _calc_query_candidates_and_sims_compact = _py_calc_query_candidates_and_sims_compact
 else:
     try:
         from bblean._cpp_ivf import (  # type: ignore
@@ -316,9 +312,7 @@ def _write_coarse_cluster_summaries(
     on bits of a query are contiguous. Summaries of coarse cluster ``j`` are
     ``summary_offsets[j]:summary_offsets[j + 1]``
     """
-    nums_summaries = np.minimum(
-        np.diff(coarse_offsets), summaries_per_coarse_cluster
-    )
+    nums_summaries = np.minimum(np.diff(coarse_offsets), summaries_per_coarse_cluster)
     summary_offsets = np.concatenate([[0], np.cumsum(nums_summaries)]).astype(np.int64)
     total_num_summaries = int(summary_offsets[-1])
     num_bits = fps.shape[1] * 8

@@ -98,9 +98,7 @@ def test_compact_query_candidates_and_sims_match_packed() -> None:
             fps, original_fp_idxs, offsets, selected, query
         )
         for fn in fns:
-            actual = fn(
-                *compact_arrays, original_fp_idxs, offsets, selected, query
-            )
+            actual = fn(*compact_arrays, original_fp_idxs, offsets, selected, query)
             np.testing.assert_array_equal(actual[0], expect[0])
             np.testing.assert_array_equal(actual[1], expect[1])
 
