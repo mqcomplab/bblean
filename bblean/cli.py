@@ -2293,7 +2293,6 @@ def _build_idx(
         fps_files = sorted(fps_path.glob("*.npy"))
     elif fps_path.is_file():
         fps_files = [fps_path]
-        fps_path = fps_path.parent
     else:
         raise ValueError("Fingerprints are required to build the index")
 
@@ -2302,9 +2301,9 @@ def _build_idx(
             "[italic]Merging fingerprint files for IVF index...[/italic]",
             spinner="dots",
         ):
-            fps_path = fps_path.parent / "merged-fps"
-            _merge_fps(fps_path.parent / "input-fps", fps_path)
-            fps_files = sorted(fps_path.glob("*.npy"))
+            merged_fps_path = clusters_path.parent / "merged-fps"
+            _merge_fps(fps_path, merged_fps_path)
+            fps_files = sorted(merged_fps_path.glob("*.npy"))
             assert len(fps_files) == 1
             symlink_fps = False
 
@@ -2316,7 +2315,6 @@ def _build_idx(
             smiles_files = sorted(smiles_path.glob("*.smi"))
         else:
             smiles_files = [smiles_path]
-            smiles_path = smiles_path.parent
     else:
         if not (
             inferred_smiles_path.is_dir()
@@ -2355,11 +2353,13 @@ def _build_idx(
         with open(global_clusters_path, mode="wb") as f:
             pickle.dump(index._members, f)
         if symlink_fps:
+            inferred_fps_path.mkdir()
             for file in fps_files:
-                (fps_path / file.name).symlink_to(file.resolve())
+                (inferred_fps_path / file.name).symlink_to(file.resolve())
         if smiles_path is not None:
+            inferred_smiles_path.mkdir()
             for file in smiles_files:
-                (smiles_path / file.name).symlink_to(file.resolve())
+                (inferred_smiles_path / file.name).symlink_to(file.resolve())
     console.print("Successfully built IVF index")
 
 
