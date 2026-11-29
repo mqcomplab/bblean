@@ -25,6 +25,34 @@ from bblean.fingerprints import pack_fingerprints, unpack_fingerprints
 _PREDICT_BATCH_SIZE = 16384
 
 _SEARCH_ROUTING_METHODS = ("coarse-cluster-medoid", "coarse-cluster-centroid")
+_SUMMARY_ROUTING_PREFIX = "coarse-summary-"
+_SUMMARY_SAMPLE_SIZE_FACTOR = 64
+_SUMMARY_NUM_PASSES = 2
+_DEFAULT_SUMMARY_ROUTING_KWARGS = {
+    "margin_std_devs_num": 2.0,
+    "extra_margin_weight": 0.75,
+}
+
+
+def _summary_size_from_routing_method(search_routing_method: str) -> int | None:
+    r"""Target summary size of a 'coarse-summary-<size>' method, None for others
+
+    Raises if the method is not supported
+    """
+    if search_routing_method in _SEARCH_ROUTING_METHODS:
+        return None
+    size_str = search_routing_method.removeprefix(_SUMMARY_ROUTING_PREFIX)
+    if (
+        search_routing_method.startswith(_SUMMARY_ROUTING_PREFIX)
+        and size_str.isdigit()
+        and int(size_str) > 0
+    ):
+        return int(size_str)
+    raise ValueError(
+        f"Unsupported search routing method '{search_routing_method}', supported:"
+        f" {', '.join(_SEARCH_ROUTING_METHODS)} or"
+        f" '{_SUMMARY_ROUTING_PREFIX}<size>' (size a positive integer)"
+    )
 
 
 def _split_to_capacity(
@@ -90,6 +118,102 @@ def _split_large_clusters(
             new_centrals.append(_calc_central(packed_fps[part], "centroid"))
     new_offsets = np.concatenate([[0], np.cumsum(new_sizes)]).astype(np.int64)
     return np.concatenate(new_idxs_chunks), new_offsets, np.vstack(new_centrals)
+
+
+def _split_into_summaries(
+    fps: NDArray[np.uint8],
+    num_summaries: int,
+    sample_size_factor: int,
+    num_passes: int,
+) -> NDArray[np.int64]:
+    r"""Label of the summary of each fp
+
+    Farthest-first selection of the initial centers over a sample of
+    ``num_summaries * sample_size_factor`` fps, followed by ``num_passes``
+    passes of assignment and majority-vote centroid update. Some summaries may end
+    up empty. This follows Miroslav Lzicar's summary splitting.
+    """
+    num_fps = len(fps)
+    labels = np.zeros(num_fps, dtype=np.int64)
+    if num_summaries == 1:
+        return labels
+    sample_size = min(num_fps, num_summaries * sample_size_factor)
+    sample = fps[np.arange(sample_size) * max(1, num_fps // sample_size)]
+    centers = np.empty((num_summaries, fps.shape[1]), dtype=np.uint8)
+    centers[0] = fps[0]
+    nearest_sims = np.full(sample_size, -1.0)
+    for c in range(1, num_summaries):
+        nearest_sims = np.maximum(nearest_sims, jt_sim_packed(sample, centers[c - 1]))
+        centers[c] = sample[np.argmin(nearest_sims)]
+    for _ in range(num_passes):
+        best_sims = np.full(num_fps, -1.0)
+        for c in range(num_summaries):
+            sims = jt_sim_packed(fps, centers[c])
+            is_better = sims > best_sims
+            labels[is_better] = c
+            best_sims[is_better] = sims[is_better]
+        for c in range(num_summaries):
+            members = fps[labels == c]
+            if len(members):
+                members_sum = np.unpackbits(members, axis=1).sum(axis=0)
+                centers[c] = centroid_from_sum(members_sum, len(members))
+    return labels
+
+
+def _write_coarse_cluster_summaries(
+    idx_dir: Path,
+    ordered_fps: NDArray[np.uint8],
+    coarse_offsets: NDArray[np.int64],
+    summary_size: int,
+) -> None:
+    r"""Split each coarse cluster into ceil(size / summary_size) summaries
+
+    Each summary is stored as its number of fps, the mean popcount of its fps, and
+    the frequency of each bit among its fps, quantized to uint8 (255 = 1.0). Bit
+    frequencies are stored with shape (num_bits, num_summaries), so the rows of the
+    on bits of a query are contiguous. Summaries of coarse cluster ``j`` are
+    ``summary_offsets[j]:summary_offsets[j + 1]``
+    """
+    nums_summaries = -(-np.diff(coarse_offsets) // summary_size)
+    summary_offsets = np.concatenate([[0], np.cumsum(nums_summaries)]).astype(np.int64)
+    total_num_summaries = int(summary_offsets[-1])
+    num_bits = ordered_fps.shape[1] * 8
+    bit_freqs = np.lib.format.open_memmap(
+        idx_dir / "global-cluster-summary-bit-freqs.npy",
+        mode="w+",
+        dtype=np.uint8,
+        shape=(num_bits, total_num_summaries),
+    )
+    summary_sizes = np.zeros(total_num_summaries, dtype=np.int64)
+    summary_mean_popcounts = np.zeros(total_num_summaries, dtype=np.float32)
+    for j, (start, end) in enumerate(itertools.pairwise(coarse_offsets)):
+        num_summaries = int(nums_summaries[j])
+        if num_summaries == 0:
+            continue
+        coarse_fps = np.asarray(ordered_fps[start:end])
+        labels = _split_into_summaries(
+            coarse_fps,
+            num_summaries,
+            _SUMMARY_SAMPLE_SIZE_FACTOR,
+            _SUMMARY_NUM_PASSES,
+        )
+        coarse_bit_freqs = np.zeros((num_bits, num_summaries), dtype=np.uint8)
+        first = summary_offsets[j]
+        for label in range(num_summaries):
+            members = np.unpackbits(coarse_fps[labels == label], axis=1)
+            if not len(members):
+                continue
+            summary_sizes[first + label] = len(members)
+            summary_mean_popcounts[first + label] = members.sum() / len(members)
+            coarse_bit_freqs[:, label] = np.round(members.mean(axis=0) * 255)
+        bit_freqs[:, first : first + num_summaries] = coarse_bit_freqs
+    bit_freqs.flush()
+    del bit_freqs
+    np.save(idx_dir / "global-cluster-summary-offsets.npy", summary_offsets)
+    np.save(idx_dir / "global-cluster-summary-sizes.npy", summary_sizes)
+    np.save(
+        idx_dir / "global-cluster-summary-mean-popcounts.npy", summary_mean_popcounts
+    )
 
 
 @dataclasses.dataclass
@@ -197,8 +321,11 @@ def build_index_dir(
     ``split_large_clusters`` is True, fine clusters with more than
     ``ceil(N / n_clusters)`` members are bisected before the coarse clustering.
     ``random_state`` is only used by the k-means methods. ``search_routing_method``
-    selects the representative of each coarse cluster used to route queries,
-    'coarse-cluster-medoid' or 'coarse-cluster-centroid'. It is saved to
+    selects how queries are routed to coarse clusters: 'coarse-cluster-medoid' or
+    'coarse-cluster-centroid' compare the query with one representative per coarse
+    cluster, 'coarse-summary-<size>' (e.g. 'coarse-summary-32') splits each coarse
+    cluster into ``ceil(coarse_size / size)`` summaries and scores the query against
+    all of them (this follows Miroslav Lzicar's summary routing). It is saved to
     ``search-routing-method.json`` in ``idx_dir``.
     """
     idx_dir = Path(idx_dir)
@@ -222,11 +349,7 @@ def build_index_dir(
     # split_large_clusters partly compensates for the lack of weights in unweighted
     # methods, in weighted methods it mostly has no effect, or slightly worsens
     # results
-    if search_routing_method not in _SEARCH_ROUTING_METHODS:
-        raise ValueError(
-            "search_routing_method must be 'coarse-cluster-medoid'"
-            " or 'coarse-cluster-centroid'"
-        )
+    summary_size = _summary_size_from_routing_method(search_routing_method)
     n_samples = fps.shape[0]
     if n_clusters is None:
         n_clusters = max(math.ceil(math.sqrt(n_samples)), 1)
@@ -335,20 +458,27 @@ def build_index_dir(
         )
         sorted_sizes = np.diff(coarse_offsets)[size_order]
         coarse_offsets = np.concatenate([[0], np.cumsum(sorted_sizes)]).astype(np.int64)
-    coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
-    coarse_cluster_centrals = np.vstack(
-        [
-            _calc_central(fps[coarse_idxs[start:end]], coarse_central_kind)
-            for start, end in itertools.pairwise(coarse_offsets)
-        ]
-    )
-    _write_coarse_cluster_ordered_fps(
-        fps, coarse_idxs, coarse_offsets, idx_dir / "global-cluster-fps-packed.npy"
-    )
-    np.save(
-        idx_dir / "global-cluster-centrals-packed.npy",
-        coarse_cluster_centrals,
-    )
+    ordered_fps_path = idx_dir / "global-cluster-fps-packed.npy"
+    _write_coarse_cluster_ordered_fps(fps, coarse_idxs, coarse_offsets, ordered_fps_path)
+    if summary_size is None:
+        coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
+        coarse_cluster_centrals = np.vstack(
+            [
+                _calc_central(fps[coarse_idxs[start:end]], coarse_central_kind)
+                for start, end in itertools.pairwise(coarse_offsets)
+            ]
+        )
+        np.save(
+            idx_dir / "global-cluster-centrals-packed.npy",
+            coarse_cluster_centrals,
+        )
+    else:
+        _write_coarse_cluster_summaries(
+            idx_dir,
+            np.load(ordered_fps_path, mmap_mode="r"),
+            coarse_offsets,
+            summary_size,
+        )
     np.save(idx_dir / "global-cluster-offsets.npy", coarse_offsets)
     np.save(idx_dir / "global-cluster-idxs.npy", coarse_idxs)
     with open(idx_dir / "search-routing-method.json", mode="wt", encoding="utf-8") as f:
@@ -359,8 +489,8 @@ class IVFIndex:
     r"""
     Inverted File (IVF) index for efficient similarity search of chemical fingerprints.
 
-    Opens an index dir written by ``build_index_dir``, all arrays except the coarse
-    cluster centrals and offsets are memory-mapped.
+    Opens an index dir written by ``build_index_dir``. The fps, their original
+    indices, the smiles and the summary bit frequencies are memory-mapped.
 
     Fingerprints are stored **reordered** so each coarse cluster is a contiguous block
     (``coarse_cluster_offsets``), ``original_fp_idxs`` maps them back to their
@@ -372,13 +502,28 @@ class IVFIndex:
         routing_path = idx_dir / "search-routing-method.json"
         with open(routing_path, mode="rt", encoding="utf-8") as f:
             search_routing_method = json.load(f)["search_routing_method"]
-        if search_routing_method not in _SEARCH_ROUTING_METHODS:
-            raise ValueError(
-                f"Unsupported search routing method '{search_routing_method}' in"
-                f" {routing_path}, supported: {', '.join(_SEARCH_ROUTING_METHODS)}"
-            )
+        summary_size = _summary_size_from_routing_method(search_routing_method)
         self._search_routing_method = search_routing_method
-        self._centrals_packed = np.load(idx_dir / "global-cluster-centrals-packed.npy")
+        self._centrals_packed = None
+        self._summary_offsets = None
+        self._summary_sizes = None
+        self._summary_mean_popcounts = None
+        self._summary_bit_freqs = None
+        if summary_size is None:
+            self._centrals_packed = np.load(
+                idx_dir / "global-cluster-centrals-packed.npy"
+            )
+        else:
+            self._summary_offsets = np.load(
+                idx_dir / "global-cluster-summary-offsets.npy"
+            )
+            self._summary_sizes = np.load(idx_dir / "global-cluster-summary-sizes.npy")
+            self._summary_mean_popcounts = np.load(
+                idx_dir / "global-cluster-summary-mean-popcounts.npy"
+            )
+            self._summary_bit_freqs = np.load(
+                idx_dir / "global-cluster-summary-bit-freqs.npy", mmap_mode="r"
+            )
         self._coarse_cluster_ordered_fps = np.load(
             idx_dir / "global-cluster-fps-packed.npy", mmap_mode="r"
         )
@@ -400,13 +545,52 @@ class IVFIndex:
     def search_routing_method(self) -> str:
         return self._search_routing_method
 
+    def _calc_coarse_cluster_summary_scores(
+        self, query_fp_packed: NDArray[np.uint8]
+    ) -> NDArray[np.float64]:
+        r"""Score of each coarse cluster, the max score of its summaries
+
+        The score of a summary estimates the Tanimoto similarity between the query
+        and the summary fps most similar to it: the expected intersection (sum of the
+        frequencies of the query on bits) plus a margin that grows with its standard
+        deviation and with the summary size, divided by the resulting union
+        """
+        assert self._summary_bit_freqs is not None
+        assert self._summary_sizes is not None
+        assert self._summary_mean_popcounts is not None
+        assert self._summary_offsets is not None
+        query_on_bits = np.flatnonzero(np.unpackbits(query_fp_packed))
+        query_popcount = len(query_on_bits)
+        freqs = self._summary_bit_freqs[query_on_bits].astype(np.float32) / 255
+        intersection_mean = freqs.sum(axis=0, dtype=np.float64)
+        intersection_var = (freqs * (1 - freqs)).sum(axis=0, dtype=np.float64)
+        log_term = np.sqrt(2 * np.log(np.maximum(self._summary_sizes, 1)))
+        intersection = np.minimum(
+            intersection_mean + (2 + 0.75 * log_term) * np.sqrt(intersection_var),
+            query_popcount,
+        )
+        union = query_popcount + self._summary_mean_popcounts - intersection
+        summary_scores = np.divide(
+            intersection, union, out=np.zeros(len(union)), where=union > 0
+        )
+        offsets = self._summary_offsets
+        coarse_cluster_scores = np.full(len(offsets) - 1, -np.inf)
+        has_summaries = np.diff(offsets) > 0
+        coarse_cluster_scores[has_summaries] = np.maximum.reduceat(
+            summary_scores, offsets[:-1][has_summaries]
+        )
+        return coarse_cluster_scores
+
     def _select_coarse_clusters(
         self, query_fp_packed: NDArray[np.uint8], n_probe: int
     ) -> NDArray[np.int64]:
-        r"""Indices of the n_probe coarse clusters whose centrals are most similar"""
-        similarities = jt_sim_packed(self._centrals_packed, query_fp_packed)
-        n_probe = min(n_probe, len(self._centrals_packed))
-        return np.argpartition(similarities, -n_probe)[-n_probe:]
+        r"""Indices of the n_probe coarse clusters with the highest routing scores"""
+        if self._centrals_packed is not None:
+            scores = jt_sim_packed(self._centrals_packed, query_fp_packed)
+        else:
+            scores = self._calc_coarse_cluster_summary_scores(query_fp_packed)
+        n_probe = min(n_probe, len(scores))
+        return np.argpartition(scores, -n_probe)[-n_probe:]
 
     def search(
         self,
