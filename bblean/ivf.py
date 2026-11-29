@@ -1,5 +1,11 @@
 r"""IVF (Inverted File) search index implementation using BitBIRCH clustering.
 
+.. warning::
+
+    The API for the IVF index is experimental and subject to change. If you are
+    using the IVF index, it is recommended to do so from the CLI and not rely on any
+    function in this module directly
+
 IVF is efficient search index for chemical fingerprints that uses BitBIRCH to partition
 the cluster space. Searches in this space use approximate nearest neighbors.
 """
@@ -356,6 +362,8 @@ def _write_coarse_cluster_summaries(
 
 @dataclasses.dataclass
 class SearchResult:
+    r""":meta private:"""
+
     index: int
     similarity: float
     smi: str | None
@@ -510,7 +518,9 @@ def build_index_dir(
     random_state: int | None = 42,
     **method_kwargs: tp.Any,
 ) -> None:
-    r"""Build an IVF index from bitbirch clusters into ``idx_dir``
+    r""":meta private:
+
+    Build an IVF index from bitbirch clusters into ``idx_dir``
 
     Nothing is returned, open the index for searching with ``IVFIndex(idx_dir)``.
     ``fps`` may be memory-mapped, the coarse-cluster-ordered fps are written one
@@ -709,7 +719,8 @@ def build_index_dir(
 
 
 class IVFIndex:
-    r"""
+    r""":meta private:
+
     Inverted File (IVF) index for efficient similarity search of chemical fingerprints.
 
     Opens an index dir written by ``build_index_dir``. The fps (packed or in compact

@@ -563,7 +563,7 @@ def _plot_pops(
     ] = True,
     use_global: Annotated[
         bool,
-        Option("--global/--no-global"),
+        Option("--global/--no-global", hidden=True),
     ] = False,
 ) -> None:
     r"""Population plot of the clustering results"""
@@ -688,7 +688,7 @@ def _plot_umap(
     ] = None,
     use_global: Annotated[
         bool,
-        Option("--global/--no-global"),
+        Option("--global/--no-global", hidden=True),
     ] = False,
 ) -> None:
     r"""UMAP visualization of the clustering results"""
@@ -796,7 +796,7 @@ def _plot_pca(
     ] = None,
     use_global: Annotated[
         bool,
-        Option("--global/--no-global"),
+        Option("--global/--no-global", hidden=True),
     ] = False,
 ) -> None:
     r"""PCA visualization of the clustering results"""
@@ -959,7 +959,7 @@ def _plot_tsne(
     ] = True,
     use_global: Annotated[
         bool,
-        Option("--global/--no-global"),
+        Option("--global/--no-global", hidden=True),
     ] = False,
 ) -> None:
     r"""t-SNE visualization of the clustering results"""
@@ -1087,7 +1087,7 @@ def _plot_summary(
     ] = True,
     use_global: Annotated[
         bool,
-        Option("--global/--no-global"),
+        Option("--global/--no-global", hidden=True),
     ] = False,
 ) -> None:
     r"""Summary plot of the clustering results"""
@@ -1338,14 +1338,14 @@ def _run(
     ] = True,
     build_idx: Annotated[
         bool,
-        Option("--build-idx/--no-build-idx"),
+        Option("--build-idx/--no-build-idx", hidden=True),
     ] = False,
     compact_cluster_files: Annotated[
         bool | None,
         Option(
             "--compact-cluster-files/--no-compact-cluster-files",
             help="Save clusters as cluster-idxs.npy and cluster-offsets.npy instead of"
-            " clusters.pkl. Always on with --build-idx, off otherwise by default",
+            " clusters.pkl",
         ),
     ] = None,
     idx_method: Annotated[
@@ -1721,14 +1721,14 @@ def _multiround(
     ] = True,
     build_idx: Annotated[
         bool,
-        Option("--build-idx/--no-build-idx"),
+        Option("--build-idx/--no-build-idx", hidden=True),
     ] = False,
     compact_cluster_files: Annotated[
         bool | None,
         Option(
             "--compact-cluster-files/--no-compact-cluster-files",
             help="Save clusters as cluster-idxs.npy and cluster-offsets.npy instead of"
-            " clusters.pkl. Always on with --build-idx, off otherwise by default",
+            " clusters.pkl",
         ),
     ] = None,
     idx_method: Annotated[

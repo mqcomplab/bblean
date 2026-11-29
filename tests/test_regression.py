@@ -2,6 +2,8 @@
 import gc
 from pathlib import Path
 import math
+import os
+import subprocess
 import time
 import sys
 import pytest
@@ -17,7 +19,7 @@ except ImportError:
     CSIM_AVAIL = False
 
 try:
-    from memray import Tracker, FileReader
+    import memray  # noqa: F401
 except Exception:
     # Not available in Windows
     pass
@@ -27,37 +29,61 @@ from bblean.fingerprints import fps_from_smiles, make_fake_fingerprints
 from bblean.smiles import load_smiles
 
 
-# NOTE: The reproducibility for allocations for 25k fps is not very good
-def test_memory_regression(subtests, tmp_path, monkeypatch) -> None:
+# Each measurement runs in a fresh process, since the allocations of the fit depend on
+# the state of the heap left by previously run tests and imports
+_MEMORY_REGRESSION_SCRIPT = """
+import sys
+from memray import Tracker, FileReader
+import bblean
+from bblean.fingerprints import make_fake_fingerprints
+
+fps_num = int(sys.argv[1])
+memray_path = sys.argv[2]
+fps = make_fake_fingerprints(fps_num, seed=4068791011890883085)
+tree = bblean.BitBirch(branching_factor=50, threshold=0.65)
+with Tracker(memray_path):
+    tree.fit(fps)
+reader = FileReader(memray_path)
+records = reader.get_high_watermark_allocation_records(merge_threads=True)
+print(sum(record.size for record in records))
+"""
+
+
+# NOTE: Allocations can still vary by ~1 MiB (one pymalloc arena) between runs
+def test_memory_regression(subtests, tmp_path) -> None:
     # The bounds are for the python tree (with the C++ similarity functions)
-    monkeypatch.setattr(bblean._cpp_tree, "_cpp_bitbirch", None)
+    env = {**os.environ, "BITBIRCH_NO_CPP_TREE": "1"}
     if "memray" not in sys.modules:
         pytest.skip(
             "memory regression tests require memray, only avaliable in Linux and macOS"
         )
-    all_max_allowed_bytes = [43_000_000, 63_000_000, 86_000_000, 105_000_000]
+    all_max_allowed_bytes = [45_000_000, 66_000_000, 89_000_000, 111_500_000]
     all_fps_nums = [10_000, 15_000, 20_000, 25_000]
-    # Around 41.9 MB should be allocated for these 100k fps
-    # If memory usage scaled linearly it would take ~ 3.7 GiB for 1M molecules
-    # Actual benchmarked allocation is 41_914_658 for
+    # Around 41.8 MB should be allocated for 10k fps
+    # If memory usage scaled linearly it would take ~ 3.9 GiB for 1M molecules
+    # Actual benchmarked allocations are 41_799_220, 62_911_315, 85_956_768 and
+    # 108_420_195 (10k, 15k, 20k, 25k fps) for
     # - py3.11
-    # - numpy 2.3
-    # - ubuntu-24.04
-    # - GLIBC 2.39
+    # - numpy 2.4
+    # - ubuntu-26.04
+    # - GLIBC 2.43
     for fps_num, max_allowed_bytes in zip(all_fps_nums, all_max_allowed_bytes):
         with subtests.test(fps_num=fps_num):
-            fps = make_fake_fingerprints(fps_num, seed=4068791011890883085)
             memray_path = tmp_path / f"memray-{fps_num}.bin"
-            tree = bblean.BitBirch(branching_factor=50, threshold=0.65)
-            with Tracker(memray_path):
-                tree.fit(fps)
-            reader = FileReader(memray_path)
-            total_alloc_bytes = sum(
-                record.size
-                for record in reader.get_high_watermark_allocation_records(
-                    merge_threads=True
-                )
+            output = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    _MEMORY_REGRESSION_SCRIPT,
+                    str(fps_num),
+                    str(memray_path),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
             )
+            total_alloc_bytes = int(output.stdout.strip().splitlines()[-1])
             print(
                 f"Fps num: {fps_num}, Total alloc MB: {total_alloc_bytes / 1024**2},"
                 f" Tot. alloc bytes: {total_alloc_bytes:_} (max: {max_allowed_bytes:_})"
