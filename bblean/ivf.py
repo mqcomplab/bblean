@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from bblean.bitbirch import BitBirch
 from bblean.greedy_heuristic_clustering import compact_greedy_heuristic_clustering
 from bblean.smiles import iter_smiles_from_paths
-from bblean.utils import _NpyStreamWriter
+from bblean.utils import _NpyStreamWriter, _env_var_is_on
 from bblean.similarity import jt_sim_packed, jt_isim_medoid, centroid_from_sum
 from bblean.fingerprints import pack_fingerprints, unpack_fingerprints
 
@@ -34,24 +34,162 @@ _DEFAULT_SUMMARY_ROUTING_KWARGS = {
 }
 
 
-def _summary_size_from_routing_method(search_routing_method: str) -> int | None:
-    r"""Target summary size of a 'coarse-summary-<size>' method, None for others
+def _py_calc_coarse_cluster_summary_scores(
+    query_fp_packed: NDArray[np.uint8],
+    summary_bit_freqs: NDArray[np.uint8],
+    summary_sizes: NDArray[np.int64],
+    summary_mean_popcounts: NDArray[np.float32],
+    summary_offsets: NDArray[np.int64],
+    margin_std_devs_num: float,
+    extra_margin_weight: float,
+) -> NDArray[np.float64]:
+    r"""Score of each coarse cluster, the max score of its summaries
+
+    The score of a summary estimates the Tanimoto similarity between the query and
+    the summary fps most similar to it: the expected intersection (sum of the
+    frequencies of the query on bits) plus a margin that grows with its standard
+    deviation and with the summary size, divided by the resulting union
+    """
+    query_on_bits = np.flatnonzero(np.unpackbits(query_fp_packed))
+    query_popcount = len(query_on_bits)
+    # Quantized frequencies (255 = 1.0), summed as integers
+    freqs = summary_bit_freqs[query_on_bits].astype(np.uint32)
+    intersection_mean = freqs.sum(axis=0) / 255
+    intersection_var = (freqs * (255 - freqs)).sum(axis=0) / (255 * 255)
+    # sqrt(2 ln n) approximates the expected max of n standard normal samples, the
+    # 2 is part of that approximation
+    log_term = np.sqrt(2 * np.log(np.maximum(summary_sizes, 1)))
+    margin = margin_std_devs_num + extra_margin_weight * log_term
+    intersection = np.minimum(
+        intersection_mean + margin * np.sqrt(intersection_var),
+        query_popcount,
+    )
+    union = query_popcount + summary_mean_popcounts.astype(np.float64) - intersection
+    summary_scores = np.divide(
+        intersection, union, out=np.zeros(len(union)), where=union > 0
+    )
+    coarse_cluster_scores = np.full(len(summary_offsets) - 1, -np.inf)
+    has_summaries = np.diff(summary_offsets) > 0
+    coarse_cluster_scores[has_summaries] = np.maximum.reduceat(
+        summary_scores, summary_offsets[:-1][has_summaries]
+    )
+    return coarse_cluster_scores
+
+
+def _py_calc_query_candidates_and_sims(
+    coarse_cluster_ordered_fps: NDArray[np.uint8],
+    original_fp_idxs: NDArray[np.int64],
+    coarse_cluster_offsets: NDArray[np.int64],
+    selected_coarse_clusters: NDArray[np.int64],
+    query_fp_packed: NDArray[np.uint8],
+) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
+    r"""Candidates (original fp indices) and their similarities to the query
+
+    Over the selected coarse clusters, in the order they are selected
+    """
+    sim_chunks = []
+    id_chunks = []
+    for j in selected_coarse_clusters:
+        lo = coarse_cluster_offsets[j]
+        hi = coarse_cluster_offsets[j + 1]
+        sim_chunks.append(
+            jt_sim_packed(coarse_cluster_ordered_fps[lo:hi], query_fp_packed)
+        )
+        id_chunks.append(original_fp_idxs[lo:hi])
+    return np.concatenate(id_chunks), np.concatenate(sim_chunks)
+
+
+def _py_calc_query_candidates_and_sims_compact(
+    fp_gaps: NDArray[np.uint8],
+    fp_gap_escapes: NDArray[np.uint16],
+    fp_popcounts: NDArray[np.uint16],
+    fp_gap_offsets: NDArray[np.int64],
+    fp_gap_escape_offsets: NDArray[np.int64],
+    original_fp_idxs: NDArray[np.int64],
+    coarse_cluster_offsets: NDArray[np.int64],
+    selected_coarse_clusters: NDArray[np.int64],
+    query_fp_packed: NDArray[np.uint8],
+) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
+    r"""Same as _py_calc_query_candidates_and_sims, for fps in compact format
+
+    See ``_encode_fps_as_gaps`` for the format
+    """
+    query_bits = np.unpackbits(query_fp_packed)
+    query_popcount = int(query_bits.sum())
+    sim_chunks = []
+    id_chunks = []
+    for j in selected_coarse_clusters:
+        lo = coarse_cluster_offsets[j]
+        hi = coarse_cluster_offsets[j + 1]
+        gaps = fp_gaps[fp_gap_offsets[j] : fp_gap_offsets[j + 1]].astype(np.int64)
+        gaps[gaps == 0] = fp_gap_escapes[
+            fp_gap_escape_offsets[j] : fp_gap_escape_offsets[j + 1]
+        ]
+        popcounts = fp_popcounts[lo:hi].astype(np.int64)
+        gaps_cumsum = np.concatenate([[0], np.cumsum(gaps)])
+        row_starts = np.cumsum(popcounts) - popcounts
+        # Positions are the cumsum of the gaps since the start of each row, minus 1
+        positions = (
+            gaps_cumsum[1:] - np.repeat(gaps_cumsum[row_starts], popcounts) - 1
+        )
+        row_of_each_position = np.repeat(np.arange(hi - lo), popcounts)
+        intersections = np.bincount(
+            row_of_each_position, weights=query_bits[positions], minlength=hi - lo
+        )
+        unions = popcounts + query_popcount - intersections
+        sim_chunks.append(intersections / np.maximum(unions, 1))
+        id_chunks.append(original_fp_idxs[lo:hi])
+    return np.concatenate(id_chunks), np.concatenate(sim_chunks)
+
+
+_calc_coarse_cluster_summary_scores: tp.Callable[..., NDArray[np.float64]]
+_calc_query_candidates_and_sims: tp.Callable[
+    ..., tuple[NDArray[np.int64], NDArray[np.float64]]
+]
+_calc_query_candidates_and_sims_compact: tp.Callable[
+    ..., tuple[NDArray[np.int64], NDArray[np.float64]]
+]
+if _env_var_is_on("BITBIRCH_NO_EXTENSIONS"):
+    _calc_coarse_cluster_summary_scores = _py_calc_coarse_cluster_summary_scores
+    _calc_query_candidates_and_sims = _py_calc_query_candidates_and_sims
+    _calc_query_candidates_and_sims_compact = (
+        _py_calc_query_candidates_and_sims_compact
+    )
+else:
+    try:
+        from bblean._cpp_ivf import (  # type: ignore
+            calc_coarse_cluster_summary_scores as _calc_coarse_cluster_summary_scores,
+            calc_query_candidates_and_sims as _calc_query_candidates_and_sims,
+            calc_query_candidates_and_sims_compact as _calc_query_candidates_and_sims_compact,  # noqa:E501
+        )
+    except ImportError:
+        _calc_coarse_cluster_summary_scores = _py_calc_coarse_cluster_summary_scores
+        _calc_query_candidates_and_sims = _py_calc_query_candidates_and_sims
+        _calc_query_candidates_and_sims_compact = (
+            _py_calc_query_candidates_and_sims_compact
+        )
+
+
+def _summaries_per_coarse_cluster_from_routing_method(
+    search_routing_method: str,
+) -> int | None:
+    r"""Summaries per coarse cluster of 'coarse-summary-<num>' methods, else None
 
     Raises if the method is not supported
     """
     if search_routing_method in _SEARCH_ROUTING_METHODS:
         return None
-    size_str = search_routing_method.removeprefix(_SUMMARY_ROUTING_PREFIX)
+    num_str = search_routing_method.removeprefix(_SUMMARY_ROUTING_PREFIX)
     if (
         search_routing_method.startswith(_SUMMARY_ROUTING_PREFIX)
-        and size_str.isdigit()
-        and int(size_str) > 0
+        and num_str.isdigit()
+        and int(num_str) > 0
     ):
-        return int(size_str)
+        return int(num_str)
     raise ValueError(
         f"Unsupported search routing method '{search_routing_method}', supported:"
         f" {', '.join(_SEARCH_ROUTING_METHODS)} or"
-        f" '{_SUMMARY_ROUTING_PREFIX}<size>' (size a positive integer)"
+        f" '{_SUMMARY_ROUTING_PREFIX}<num>' (num a positive integer)"
     )
 
 
@@ -162,11 +300,15 @@ def _split_into_summaries(
 
 def _write_coarse_cluster_summaries(
     idx_dir: Path,
-    ordered_fps: NDArray[np.uint8],
+    fps: NDArray[np.uint8],
+    coarse_idxs: NDArray[np.int64],
     coarse_offsets: NDArray[np.int64],
-    summary_size: int,
+    summaries_per_coarse_cluster: int,
 ) -> None:
-    r"""Split each coarse cluster into ceil(size / summary_size) summaries
+    r"""Split each coarse cluster into summaries_per_coarse_cluster summaries
+
+    Coarse clusters with fewer fps than summaries_per_coarse_cluster get one summary
+    per fp.
 
     Each summary is stored as its number of fps, the mean popcount of its fps, and
     the frequency of each bit among its fps, quantized to uint8 (255 = 1.0). Bit
@@ -174,10 +316,12 @@ def _write_coarse_cluster_summaries(
     on bits of a query are contiguous. Summaries of coarse cluster ``j`` are
     ``summary_offsets[j]:summary_offsets[j + 1]``
     """
-    nums_summaries = -(-np.diff(coarse_offsets) // summary_size)
+    nums_summaries = np.minimum(
+        np.diff(coarse_offsets), summaries_per_coarse_cluster
+    )
     summary_offsets = np.concatenate([[0], np.cumsum(nums_summaries)]).astype(np.int64)
     total_num_summaries = int(summary_offsets[-1])
-    num_bits = ordered_fps.shape[1] * 8
+    num_bits = fps.shape[1] * 8
     bit_freqs = np.lib.format.open_memmap(
         idx_dir / "global-cluster-summary-bit-freqs.npy",
         mode="w+",
@@ -190,7 +334,7 @@ def _write_coarse_cluster_summaries(
         num_summaries = int(nums_summaries[j])
         if num_summaries == 0:
             continue
-        coarse_fps = np.asarray(ordered_fps[start:end])
+        coarse_fps = fps[coarse_idxs[start:end]]
         labels = _split_into_summaries(
             coarse_fps,
             num_summaries,
@@ -288,6 +432,71 @@ def _write_coarse_cluster_ordered_fps(
     del out
 
 
+def _encode_fps_as_gaps(
+    fps: NDArray[np.uint8],
+) -> tuple[NDArray[np.uint8], NDArray[np.uint16], NDArray[np.uint16]]:
+    r"""Encode packed fps as the gaps between their on bits
+
+    Returns ``(gaps, gap_escapes, popcounts)``. The on bits (``np.unpackbits``
+    positions) of each fp are stored in increasing order as the gap from the previous
+    on bit of the same fp, the first gap is ``position + 1``. All gaps are >= 1, a gap
+    that does not fit in a uint8 is stored as 0, and its value is stored in
+    ``gap_escapes``. ``popcounts`` holds the number of gaps of each fp.
+    """
+    rows, positions = np.nonzero(np.unpackbits(fps, axis=1))
+    popcounts = np.bincount(rows, minlength=len(fps)).astype(np.uint16)
+    prev_positions = np.concatenate([[-1], positions[:-1]])
+    position_is_row_first = np.diff(rows, prepend=-1) != 0
+    prev_positions[position_is_row_first] = -1
+    gaps = positions - prev_positions
+    gap_is_escaped = gaps > np.iinfo(np.uint8).max
+    gap_bytes = np.where(gap_is_escaped, 0, gaps).astype(np.uint8)
+    return gap_bytes, gaps[gap_is_escaped].astype(np.uint16), popcounts
+
+
+def _write_coarse_cluster_ordered_fps_as_gaps(
+    idx_dir: Path,
+    fps: NDArray[np.uint8],
+    coarse_idxs: NDArray[np.int64],
+    coarse_offsets: NDArray[np.int64],
+) -> None:
+    r"""Write fps reordered so each coarse cluster is contiguous, in compact format
+
+    See ``_encode_fps_as_gaps`` for the format. The gaps (and gap escapes) of coarse
+    cluster ``j`` are ``gaps[gap_offsets[j]:gap_offsets[j + 1]]``
+    """
+    gap_offsets = [0]
+    gap_escape_offsets = [0]
+    with (
+        _NpyStreamWriter(idx_dir / "global-cluster-fps-gaps.npy", np.uint8) as gaps_w,
+        _NpyStreamWriter(
+            idx_dir / "global-cluster-fps-gap-escapes.npy", np.uint16
+        ) as escapes_w,
+        _NpyStreamWriter(
+            idx_dir / "global-cluster-fps-popcounts.npy", np.uint16
+        ) as popcounts_w,
+    ):
+        for start, end in itertools.pairwise(coarse_offsets):
+            for chunk_start in range(start, end, _PREDICT_BATCH_SIZE):
+                chunk_end = min(chunk_start + _PREDICT_BATCH_SIZE, end)
+                gaps, gap_escapes, popcounts = _encode_fps_as_gaps(
+                    fps[coarse_idxs[chunk_start:chunk_end]]
+                )
+                gaps_w.write(gaps)
+                escapes_w.write(gap_escapes)
+                popcounts_w.write(popcounts)
+            gap_offsets.append(gaps_w.num_rows)
+            gap_escape_offsets.append(escapes_w.num_rows)
+    np.save(
+        idx_dir / "global-cluster-fps-gap-offsets.npy",
+        np.array(gap_offsets, dtype=np.int64),
+    )
+    np.save(
+        idx_dir / "global-cluster-fps-gap-escape-offsets.npy",
+        np.array(gap_escape_offsets, dtype=np.int64),
+    )
+
+
 def build_index_dir(
     idx_dir: Path,
     member_idxs: NDArray[np.int64],
@@ -302,6 +511,7 @@ def build_index_dir(
     direct_reassignment: bool = False,
     split_large_clusters: bool = False,
     search_routing_method: str = "coarse-cluster-medoid",
+    compact_index: bool = True,
     method: str = "greedy-heuristic",
     random_state: int | None = 42,
     **method_kwargs: tp.Any,
@@ -323,10 +533,11 @@ def build_index_dir(
     ``random_state`` is only used by the k-means methods. ``search_routing_method``
     selects how queries are routed to coarse clusters: 'coarse-cluster-medoid' or
     'coarse-cluster-centroid' compare the query with one representative per coarse
-    cluster, 'coarse-summary-<size>' (e.g. 'coarse-summary-32') splits each coarse
-    cluster into ``ceil(coarse_size / size)`` summaries and scores the query against
-    all of them (this follows Miroslav Lzicar's summary routing). It is saved to
-    ``search-routing-method.json`` in ``idx_dir``.
+    cluster, 'coarse-summary-<num>' (e.g. 'coarse-summary-4') splits each coarse
+    cluster into ``num`` summaries and scores the query against all of them (this
+    follows Miroslav Lzicar's summary routing). It is saved to
+    ``search-routing-method.json`` in ``idx_dir``. ``compact_index``: Encode index in
+    a compact manner, around 4x smaller but 15-20% slower search.
     """
     idx_dir = Path(idx_dir)
     idx_dir.mkdir(parents=True, exist_ok=True)
@@ -349,7 +560,12 @@ def build_index_dir(
     # split_large_clusters partly compensates for the lack of weights in unweighted
     # methods, in weighted methods it mostly has no effect, or slightly worsens
     # results
-    summary_size = _summary_size_from_routing_method(search_routing_method)
+    summaries_per_coarse_cluster = _summaries_per_coarse_cluster_from_routing_method(
+        search_routing_method
+    )
+    # Gap escapes and popcounts are uint16
+    if compact_index and fps.shape[1] * 8 > np.iinfo(np.uint16).max:
+        raise ValueError("compact_index supports fps of at most 65535 bits")
     n_samples = fps.shape[0]
     if n_clusters is None:
         n_clusters = max(math.ceil(math.sqrt(n_samples)), 1)
@@ -458,11 +674,15 @@ def build_index_dir(
         )
         sorted_sizes = np.diff(coarse_offsets)[size_order]
         coarse_offsets = np.concatenate([[0], np.cumsum(sorted_sizes)]).astype(np.int64)
-    ordered_fps_path = idx_dir / "global-cluster-fps-packed.npy"
-    _write_coarse_cluster_ordered_fps(
-        fps, coarse_idxs, coarse_offsets, ordered_fps_path
-    )
-    if summary_size is None:
+    if compact_index:
+        _write_coarse_cluster_ordered_fps_as_gaps(
+            idx_dir, fps, coarse_idxs, coarse_offsets
+        )
+    else:
+        _write_coarse_cluster_ordered_fps(
+            fps, coarse_idxs, coarse_offsets, idx_dir / "global-cluster-fps-packed.npy"
+        )
+    if summaries_per_coarse_cluster is None:
         coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
         coarse_cluster_centrals = np.vstack(
             [
@@ -477,14 +697,15 @@ def build_index_dir(
     else:
         _write_coarse_cluster_summaries(
             idx_dir,
-            np.load(ordered_fps_path, mmap_mode="r"),
+            fps,
+            coarse_idxs,
             coarse_offsets,
-            summary_size,
+            summaries_per_coarse_cluster,
         )
     np.save(idx_dir / "global-cluster-offsets.npy", coarse_offsets)
     np.save(idx_dir / "global-cluster-idxs.npy", coarse_idxs)
     routing_info: dict[str, tp.Any] = {"search_routing_method": search_routing_method}
-    if summary_size is not None:
+    if summaries_per_coarse_cluster is not None:
         routing_info["summary_build_params"] = {
             "sample_size_factor": _SUMMARY_SAMPLE_SIZE_FACTOR,
             "num_passes": _SUMMARY_NUM_PASSES,
@@ -497,14 +718,15 @@ class IVFIndex:
     r"""
     Inverted File (IVF) index for efficient similarity search of chemical fingerprints.
 
-    Opens an index dir written by ``build_index_dir``. The fps, their original
-    indices, the smiles and the summary bit frequencies are memory-mapped.
+    Opens an index dir written by ``build_index_dir``. The fps (packed or in compact
+    format), their original indices, the smiles and the summary bit frequencies are
+    memory-mapped.
 
     Fingerprints are stored **reordered** so each coarse cluster is a contiguous block
     (``coarse_cluster_offsets``), ``original_fp_idxs`` maps them back to their
     original indices.
 
-    ``routing_kwargs`` are only supported by 'coarse-summary-<size>' routing:
+    ``routing_kwargs`` are only supported by 'coarse-summary-<num>' routing:
     ``margin_std_devs_num`` (default 2.0, must be >= 0) is the margin added to the
     expected intersection of each summary, in standard deviations, and
     ``extra_margin_weight`` (default 0.75, must be >= 0) weighs an extra margin that
@@ -518,13 +740,15 @@ class IVFIndex:
         routing_path = idx_dir / "search-routing-method.json"
         with open(routing_path, mode="rt", encoding="utf-8") as f:
             search_routing_method = json.load(f)["search_routing_method"]
-        summary_size = _summary_size_from_routing_method(search_routing_method)
-        if summary_size is None and routing_kwargs:
+        summaries_per_coarse_cluster = (
+            _summaries_per_coarse_cluster_from_routing_method(search_routing_method)
+        )
+        if summaries_per_coarse_cluster is None and routing_kwargs:
             raise ValueError(
                 f"routing_kwargs are not supported by '{search_routing_method}'"
             )
         self._routing_kwargs = None
-        if summary_size is not None:
+        if summaries_per_coarse_cluster is not None:
             self._routing_kwargs = _DEFAULT_SUMMARY_ROUTING_KWARGS.copy()
             routing_kwargs = routing_kwargs or {}
             unknown_keys = set(routing_kwargs) - set(self._routing_kwargs)
@@ -544,7 +768,7 @@ class IVFIndex:
         self._summary_sizes = None
         self._summary_mean_popcounts = None
         self._summary_bit_freqs = None
-        if summary_size is None:
+        if summaries_per_coarse_cluster is None:
             self._centrals_packed = np.load(
                 idx_dir / "global-cluster-centrals-packed.npy"
             )
@@ -559,9 +783,36 @@ class IVFIndex:
             self._summary_bit_freqs = np.load(
                 idx_dir / "global-cluster-summary-bit-freqs.npy", mmap_mode="r"
             )
-        self._coarse_cluster_ordered_fps = np.load(
-            idx_dir / "global-cluster-fps-packed.npy", mmap_mode="r"
-        )
+        # Fps are stored either packed or in compact format (gaps between on bits)
+        self._coarse_cluster_ordered_fps = None
+        self._fp_gaps = None
+        self._fp_gap_escapes = None
+        self._fp_popcounts = None
+        self._fp_gap_offsets = None
+        self._fp_gap_escape_offsets = None
+        packed_fps_path = idx_dir / "global-cluster-fps-packed.npy"
+        fp_gaps_path = idx_dir / "global-cluster-fps-gaps.npy"
+        if packed_fps_path.is_file() == fp_gaps_path.is_file():
+            raise ValueError(
+                f"{idx_dir} must have exactly one of {packed_fps_path.name}"
+                f" and {fp_gaps_path.name}"
+            )
+        if packed_fps_path.is_file():
+            self._coarse_cluster_ordered_fps = np.load(packed_fps_path, mmap_mode="r")
+        else:
+            self._fp_gaps = np.load(fp_gaps_path, mmap_mode="r")
+            self._fp_gap_escapes = np.load(
+                idx_dir / "global-cluster-fps-gap-escapes.npy", mmap_mode="r"
+            )
+            self._fp_popcounts = np.load(
+                idx_dir / "global-cluster-fps-popcounts.npy", mmap_mode="r"
+            )
+            self._fp_gap_offsets = np.load(
+                idx_dir / "global-cluster-fps-gap-offsets.npy"
+            )
+            self._fp_gap_escape_offsets = np.load(
+                idx_dir / "global-cluster-fps-gap-escape-offsets.npy"
+            )
         self._coarse_cluster_offsets = np.load(idx_dir / "global-cluster-offsets.npy")
         self._original_fp_idxs = np.load(
             idx_dir / "global-cluster-idxs.npy", mmap_mode="r"
@@ -580,48 +831,6 @@ class IVFIndex:
     def search_routing_method(self) -> str:
         return self._search_routing_method
 
-    def _calc_coarse_cluster_summary_scores(
-        self, query_fp_packed: NDArray[np.uint8]
-    ) -> NDArray[np.float64]:
-        r"""Score of each coarse cluster, the max score of its summaries
-
-        The score of a summary estimates the Tanimoto similarity between the query
-        and the summary fps most similar to it: the expected intersection (sum of the
-        frequencies of the query on bits) plus a margin that grows with its standard
-        deviation and with the summary size, divided by the resulting union
-        """
-        assert self._summary_bit_freqs is not None
-        assert self._summary_sizes is not None
-        assert self._summary_mean_popcounts is not None
-        assert self._summary_offsets is not None
-        assert self._routing_kwargs is not None
-        query_on_bits = np.flatnonzero(np.unpackbits(query_fp_packed))
-        query_popcount = len(query_on_bits)
-        freqs = self._summary_bit_freqs[query_on_bits].astype(np.float32) / 255
-        intersection_mean = freqs.sum(axis=0, dtype=np.float64)
-        intersection_var = (freqs * (1 - freqs)).sum(axis=0, dtype=np.float64)
-        # sqrt(2 ln n) approximates the expected max of n standard normal samples, the
-        # 2 is part of that approximation
-        log_term = np.sqrt(2 * np.log(np.maximum(self._summary_sizes, 1)))
-        margin_std_devs_num = self._routing_kwargs["margin_std_devs_num"]
-        extra_margin_weight = self._routing_kwargs["extra_margin_weight"]
-        margin = margin_std_devs_num + extra_margin_weight * log_term
-        intersection = np.minimum(
-            intersection_mean + margin * np.sqrt(intersection_var),
-            query_popcount,
-        )
-        union = query_popcount + self._summary_mean_popcounts - intersection
-        summary_scores = np.divide(
-            intersection, union, out=np.zeros(len(union)), where=union > 0
-        )
-        offsets = self._summary_offsets
-        coarse_cluster_scores = np.full(len(offsets) - 1, -np.inf)
-        has_summaries = np.diff(offsets) > 0
-        coarse_cluster_scores[has_summaries] = np.maximum.reduceat(
-            summary_scores, offsets[:-1][has_summaries]
-        )
-        return coarse_cluster_scores
-
     def _select_coarse_clusters(
         self, query_fp_packed: NDArray[np.uint8], n_probe: int
     ) -> NDArray[np.int64]:
@@ -629,7 +838,20 @@ class IVFIndex:
         if self._centrals_packed is not None:
             scores = jt_sim_packed(self._centrals_packed, query_fp_packed)
         else:
-            scores = self._calc_coarse_cluster_summary_scores(query_fp_packed)
+            assert self._summary_bit_freqs is not None
+            assert self._summary_sizes is not None
+            assert self._summary_mean_popcounts is not None
+            assert self._summary_offsets is not None
+            assert self._routing_kwargs is not None
+            scores = _calc_coarse_cluster_summary_scores(
+                query_fp_packed,
+                self._summary_bit_freqs,
+                self._summary_sizes,
+                self._summary_mean_popcounts,
+                self._summary_offsets,
+                self._routing_kwargs["margin_std_devs_num"],
+                self._routing_kwargs["extra_margin_weight"],
+            )
         n_probe = min(n_probe, len(scores))
         return np.argpartition(scores, -n_probe)[-n_probe:]
 
@@ -660,6 +882,9 @@ class IVFIndex:
                 - similarity: Tanimoto similarity to query
                 - smi: SMILES string (if available, else None)
         """
+        # Miroslav's original implementation has to run decompression on every step, but
+        # this is extremely expensive, it is around 12x the cost of scoring.
+        # For local data, the decompression doesn't buy anything at all
         if k <= 0:
             raise ValueError("k must be > 0")
         if n_probe <= 0:
@@ -668,18 +893,30 @@ class IVFIndex:
         if not input_is_packed:
             query_fp = pack_fingerprints(query_fp)
 
-        offsets = self._coarse_cluster_offsets
-        sim_chunks = []
-        id_chunks = []
-        for j in self._select_coarse_clusters(query_fp, n_probe):
-            lo = offsets[j]
-            hi = offsets[j + 1]
-            sim_chunks.append(
-                jt_sim_packed(self._coarse_cluster_ordered_fps[lo:hi], query_fp)
+        # (1) select coarse clusters
+        selected_coarse_clusters = self._select_coarse_clusters(query_fp, n_probe)
+
+        # (2) candidates and similarities
+        if self._coarse_cluster_ordered_fps is not None:
+            candidates, similarities = _calc_query_candidates_and_sims(
+                self._coarse_cluster_ordered_fps,
+                self._original_fp_idxs,
+                self._coarse_cluster_offsets,
+                selected_coarse_clusters,
+                query_fp,
             )
-            id_chunks.append(self._original_fp_idxs[lo:hi])
-        similarities = np.concatenate(sim_chunks)
-        candidates = np.concatenate(id_chunks)
+        else:
+            candidates, similarities = _calc_query_candidates_and_sims_compact(
+                self._fp_gaps,
+                self._fp_gap_escapes,
+                self._fp_popcounts,
+                self._fp_gap_offsets,
+                self._fp_gap_escape_offsets,
+                self._original_fp_idxs,
+                self._coarse_cluster_offsets,
+                selected_coarse_clusters,
+                query_fp,
+            )
 
         # Apply threshold filter
         if threshold > 0.0:

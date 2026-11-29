@@ -2366,10 +2366,18 @@ def _build_idx(
         Option(
             "--search-routing-method",
             help="How queries are routed to coarse clusters:"
-            " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<size>"
-            " (e.g. coarse-summary-32)",
+            " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<num>"
+            " (num summaries per coarse cluster, e.g. coarse-summary-4)",
         ),
     ] = "coarse-cluster-medoid",
+    compact_index: Annotated[
+        bool,
+        Option(
+            "--compact-index/--no-compact-index",
+            help="Encode index in a compact manner, around 4x smaller but 15-20%"
+            " slower search",
+        ),
+    ] = True,
     verbose: Annotated[
         bool,
         Option("--verbose/--no-verbose"),
@@ -2470,6 +2478,7 @@ def _build_idx(
                 direct_reassignment=direct_reassignment,
                 split_large_clusters=split_large_clusters,
                 search_routing_method=search_routing_method,
+                compact_index=compact_index,
             )
         del fps
 
