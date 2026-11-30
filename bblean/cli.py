@@ -2383,7 +2383,7 @@ def _build_idx(
     split_large_clusters: Annotated[
         bool,
         Option("--split-large-clusters/--no-split-large-clusters"),
-    ] = False,
+    ] = True,
     centrals: Annotated[
         str,
         Option(

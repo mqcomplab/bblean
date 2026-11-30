@@ -132,3 +132,81 @@ def test_compact_index_search_matches_packed(tmp_path: Path) -> None:
             assert [r.similarity for r in compact_res] == [
                 r.similarity for r in packed_res
             ]
+
+
+def test_resolve_idx_dir(tmp_path: Path) -> None:
+    from bblean.ivf import _resolve_idx_dir, CONFIG_FILE_NAME
+
+    for name in ("build-idx-aaa111", "build-idx-bbb222"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / CONFIG_FILE_NAME).write_text("{}")
+    # Dirs without a config are not index dirs
+    (tmp_path / "build-idx-ccc333").mkdir()
+
+    assert _resolve_idx_dir(tmp_path, "a") == tmp_path / "build-idx-aaa111"
+    assert _resolve_idx_dir(tmp_path, "bbb") == tmp_path / "build-idx-bbb222"
+    idx_dir = tmp_path / "build-idx-aaa111"
+    assert _resolve_idx_dir(idx_dir, None) == idx_dir
+    assert _resolve_idx_dir(idx_dir, "aa") == idx_dir
+    with pytest.raises(ValueError, match="Several index dirs"):
+        _resolve_idx_dir(tmp_path, None)
+    with pytest.raises(ValueError, match="No index dir"):
+        _resolve_idx_dir(tmp_path, "ccc")
+    with pytest.raises(ValueError, match="doesn't match"):
+        _resolve_idx_dir(idx_dir, "b")
+
+
+@pytest.mark.parametrize(
+    "method, routing, split_large_clusters",
+    [
+        ("greedy-heuristic", "coarse-summary-64", False),
+        ("greedy-heuristic", "coarse-cluster-centroid", True),
+        ("kmeans", "coarse-cluster-medoid", False),
+        ("kmeans-weighted-normalized", "coarse-summary-4", True),
+    ],
+)
+def test_build_index_dir_exhaustive_search_finds_queries(
+    tmp_path: Path, method: str, routing: str, split_large_clusters: bool
+) -> None:
+    import json
+
+    from bblean.fingerprints import make_fake_fingerprints
+    from bblean.ivf import IVFIndex, build_index_dir, CONFIG_FILE_NAME
+
+    rng = np.random.default_rng(0)
+    num_fps = 400
+    fps = make_fake_fingerprints(num_fps, n_features=512, seed=12345, pack=True)
+    member_idxs = rng.permutation(num_fps).astype(np.int64)
+    member_offsets = np.concatenate([[0, 50], np.arange(60, num_fps + 1, 10)])
+    member_offsets = member_offsets.astype(np.int64)
+    centrals = fps[member_idxs[member_offsets[:-1]]]
+    build_index_dir(
+        tmp_path,
+        member_idxs,
+        member_offsets,
+        centrals,
+        fps,
+        method=method,
+        search_routing_method=routing,
+        split_large_clusters=split_large_clusters,
+        n_clusters=6,
+        extra_config={"has_smiles": False},
+    )
+    with open(tmp_path / CONFIG_FILE_NAME, mode="rt", encoding="utf-8") as f:
+        config = json.load(f)
+    assert config["method"] == method
+    assert config["search_routing_method"] == routing
+    assert config["split_large_clusters"] == split_large_clusters
+    assert config["n_clusters"] == 6
+    assert config["has_smiles"] is False
+    coarse_offsets = np.load(tmp_path / "global-cluster-offsets.npy")
+    assert coarse_offsets[-1] == num_fps
+    assert np.array_equal(
+        np.sort(np.load(tmp_path / "global-cluster-idxs.npy")), np.arange(num_fps)
+    )
+
+    idx = IVFIndex(tmp_path)
+    num_coarse_clusters = len(coarse_offsets) - 1
+    for i in range(0, num_fps, 40):
+        results = idx.search(fps[i], k=1, n_probe=num_coarse_clusters)
+        assert results[0].similarity == 1.0

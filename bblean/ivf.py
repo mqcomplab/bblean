@@ -513,7 +513,7 @@ def build_index_dir(
     n_features: int | None = None,
     sort: bool = True,
     direct_reassignment: bool = False,
-    split_large_clusters: bool = False,
+    split_large_clusters: bool = True,
     search_routing_method: str = "coarse-summary-64",
     compact_index: bool = True,
     method: str = "greedy-heuristic",
