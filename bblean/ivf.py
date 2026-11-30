@@ -331,9 +331,9 @@ class _CoarseClusterSummariesWriter:
         nums_summaries = np.minimum(
             np.diff(coarse_offsets), summaries_per_coarse_cluster
         )
-        self._summary_offsets = np.concatenate(
-            [[0], np.cumsum(nums_summaries)]
-        ).astype(np.int64)
+        self._summary_offsets = np.concatenate([[0], np.cumsum(nums_summaries)]).astype(
+            np.int64
+        )
         total_num_summaries = int(self._summary_offsets[-1])
         self._bit_freqs = np.lib.format.open_memmap(
             idx_dir / "global-cluster-summary-bit-freqs.npy",
