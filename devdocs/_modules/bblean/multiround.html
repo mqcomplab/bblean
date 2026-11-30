@@ -38,7 +38,7 @@
   <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
 <link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
 
-    <script src="../../_static/documentation_options.js?v=aeadd66a"></script>
+    <script src="../../_static/documentation_options.js?v=f31b462c"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../../_static/design-tabs.js?v=fcb327ea"></script>
@@ -825,20 +825,22 @@
     <span class="n">max_fps</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="n">cleanup</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Timer</span><span class="p">:</span>
+    <span class="n">timer</span><span class="p">:</span> <span class="n">Timer</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""Perform (possibly parallel) multi-round BitBirch clustering</span>
 
 <span class="sd">    .. warning::</span>
 
 <span class="sd">        The functionality provided by this function is stable, but its API</span>
 <span class="sd">        (the arguments it takes and its return values) may change in the future.</span>
+
+<span class="sd">    If ``timer`` is passed, its total timing must already be initialized, and the</span>
+<span class="sd">    rounds are timed with it. Otherwise nothing is timed.</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">final_merge_criterion</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">final_merge_criterion</span> <span class="o">=</span> <span class="n">midsection_merge_criterion</span>
     <span class="k">if</span> <span class="n">mp_context</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">mp_context</span> <span class="o">=</span> <span class="n">mp</span><span class="o">.</span><span class="n">get_context</span><span class="p">(</span><span class="s2">"forkserver"</span> <span class="k">if</span> <span class="n">sys</span><span class="o">.</span><span class="n">platform</span> <span class="o">==</span> <span class="s2">"linux"</span> <span class="k">else</span> <span class="kc">None</span><span class="p">)</span>
-    <span class="c1"># Returns timing and for the different rounds</span>
-    <span class="c1"># TODO: Also return peak-rss</span>
     <span class="n">console</span> <span class="o">=</span> <span class="n">get_console</span><span class="p">(</span><span class="n">silent</span><span class="o">=</span><span class="ow">not</span> <span class="n">verbose</span><span class="p">)</span>
 
     <span class="k">if</span> <span class="n">num_midsection_processes</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -855,8 +857,6 @@
         <span class="n">out_dir</span><span class="o">=</span><span class="n">out_dir</span><span class="p">,</span>
         <span class="n">n_features</span><span class="o">=</span><span class="n">n_features</span><span class="p">,</span>
     <span class="p">)</span>
-    <span class="n">timer</span> <span class="o">=</span> <span class="n">Timer</span><span class="p">()</span>
-    <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="s2">"total"</span><span class="p">)</span>
 
     <span class="c1"># Get starting and ending idxs for each file, and collect them into tuples</span>
     <span class="n">files_range_tuples</span> <span class="o">=</span> <span class="n">_get_files_range_tuples</span><span class="p">(</span><span class="n">input_files</span><span class="p">)</span>  <span class="c1"># correct</span>
@@ -864,7 +864,8 @@
 
     <span class="c1"># Initial round of clustering</span>
     <span class="n">round_idx</span> <span class="o">=</span> <span class="mi">1</span>
-    <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">timer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
     <span class="n">console</span><span class="o">.</span><span class="n">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"(Initial) Round </span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">: Cluster initial batch of fingerprints"</span><span class="p">)</span>
 
     <span class="n">initial_fn</span> <span class="o">=</span> <span class="n">_InitialRound</span><span class="p">(</span>
@@ -889,13 +890,15 @@
             <span class="p">)</span> <span class="k">as</span> <span class="n">pool</span><span class="p">:</span>
                 <span class="n">pool</span><span class="o">.</span><span class="n">map</span><span class="p">(</span><span class="n">initial_fn</span><span class="p">,</span> <span class="n">files_range_tuples</span><span class="p">)</span>
 
-    <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">timer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
     <span class="n">console</span><span class="o">.</span><span class="n">print_peak_mem</span><span class="p">(</span><span class="n">out_dir</span><span class="p">)</span>
 
     <span class="c1"># Mid-section "Tree-Merging" rounds of clustering</span>
     <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_midsection_rounds</span><span class="p">):</span>
         <span class="n">round_idx</span> <span class="o">+=</span> <span class="mi">1</span>
-        <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">timer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="n">console</span><span class="o">.</span><span class="n">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"(Midsection) Round </span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">: Re-clustering in chunks"</span><span class="p">)</span>
 
         <span class="n">file_pairs</span> <span class="o">=</span> <span class="n">_get_prev_round_buf_and_mol_idxs_files</span><span class="p">(</span><span class="n">out_dir</span><span class="p">,</span> <span class="n">round_idx</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
@@ -926,12 +929,14 @@
                 <span class="n">f</span><span class="o">.</span><span class="n">unlink</span><span class="p">()</span>
             <span class="k">for</span> <span class="n">f</span> <span class="ow">in</span> <span class="n">out_dir</span><span class="o">.</span><span class="n">glob</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">-*.pkl"</span><span class="p">):</span>
                 <span class="n">f</span><span class="o">.</span><span class="n">unlink</span><span class="p">()</span>
-        <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">timer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
         <span class="n">console</span><span class="o">.</span><span class="n">print_peak_mem</span><span class="p">(</span><span class="n">out_dir</span><span class="p">)</span>
 
     <span class="c1"># Final "Tree-Merging" round of clustering</span>
     <span class="n">round_idx</span> <span class="o">+=</span> <span class="mi">1</span>
-    <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">timer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">timer</span><span class="o">.</span><span class="n">init_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
     <span class="n">console</span><span class="o">.</span><span class="n">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"(Final) Round </span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">: Final round of clustering"</span><span class="p">)</span>
     <span class="n">file_pairs</span> <span class="o">=</span> <span class="n">_get_prev_round_buf_and_mol_idxs_files</span><span class="p">(</span><span class="n">out_dir</span><span class="p">,</span> <span class="n">round_idx</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
 
@@ -946,7 +951,8 @@
     <span class="k">with</span> <span class="n">console</span><span class="o">.</span><span class="n">status</span><span class="p">(</span><span class="s2">"[italic]BitBirching...[/italic]"</span><span class="p">,</span> <span class="n">spinner</span><span class="o">=</span><span class="s2">"dots"</span><span class="p">):</span>
         <span class="n">final_fn</span><span class="p">((</span><span class="s2">""</span><span class="p">,</span> <span class="n">file_pairs</span><span class="p">))</span>
 
-    <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">timer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">console</span><span class="p">)</span>
     <span class="n">console</span><span class="o">.</span><span class="n">print_peak_mem</span><span class="p">(</span><span class="n">out_dir</span><span class="p">)</span>
     <span class="c1"># Remove intermediate files</span>
     <span class="k">if</span> <span class="n">cleanup</span><span class="p">:</span>
@@ -954,9 +960,7 @@
             <span class="n">f</span><span class="o">.</span><span class="n">unlink</span><span class="p">()</span>
         <span class="k">for</span> <span class="n">f</span> <span class="ow">in</span> <span class="n">out_dir</span><span class="o">.</span><span class="n">glob</span><span class="p">(</span><span class="sa">f</span><span class="s2">"round-</span><span class="si">{</span><span class="n">round_idx</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">*.pkl"</span><span class="p">):</span>
             <span class="n">f</span><span class="o">.</span><span class="n">unlink</span><span class="p">()</span>
-    <span class="n">console</span><span class="o">.</span><span class="n">print</span><span class="p">()</span>
-    <span class="n">timer</span><span class="o">.</span><span class="n">end_timing</span><span class="p">(</span><span class="s2">"total"</span><span class="p">,</span> <span class="n">console</span><span class="p">,</span> <span class="n">indent</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">timer</span></div>
+    <span class="n">console</span><span class="o">.</span><span class="n">print</span><span class="p">()</span></div>
 
 </pre></div>
 
