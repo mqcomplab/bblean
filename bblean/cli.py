@@ -9,6 +9,7 @@ import itertools
 import shutil
 import sys
 import tempfile
+import hashlib
 import pickle
 import multiprocessing as mp
 import multiprocessing.shared_memory as shmem
@@ -1460,8 +1461,6 @@ def _run(
             with console.status(msg, spinner="dots"):
                 tree.recluster_inplace(shuffle=recluster_shuffle)
 
-    timer.end_timing("total", console, indent=False)
-    console.print_peak_mem(out_dir, indent=False)
     if save_tree:
         if variant != "lean":
             console.print("Can't save tree for non-lean variants", style="red")
@@ -1491,7 +1490,6 @@ def _run(
             pickle.dump(cluster_mol_ids, f)
 
     collect_system_specs_and_dump_config(ctx.params)
-    timer.dump(out_dir / "timings.json")
 
     # Symlink or copy fingerprint files
     input_fps_dir = (out_dir / "input-fps").resolve()
@@ -1520,7 +1518,18 @@ def _run(
 
     # Build the index with defaults
     if build_idx:
-        _build_idx(out_dir, method=idx_method, n_clusters=idx_n_clusters)
+        timer.init_timing("build-ivf-idx")
+        _build_idx(
+            out_dir,
+            method=idx_method,
+            n_clusters=idx_n_clusters,
+            monitor_rss=False,
+            timing=False,
+        )
+        timer.end_timing("build-ivf-idx", console)
+    timer.end_timing("total", console, indent=False)
+    console.print_peak_mem(out_dir, indent=False)
+    timer.dump(out_dir / "timings.json")
 
 
 # TODO: Currently sometimes after a round is triggered *more* files are output, since
@@ -1793,7 +1802,9 @@ def _multiround(
     if monitor_rss:
         launch_monitor_rss_daemon(out_dir / "monitor-rss.csv", monitor_rss_interval_s)
 
-    timer = run_multiround_bitbirch(
+    timer = Timer()
+    timer.init_timing("total")
+    run_multiround_bitbirch(
         input_files=input_files,
         n_features=n_features,
         input_is_packed=input_is_packed,
@@ -1820,8 +1831,8 @@ def _multiround(
         verbose=verbose,
         mp_context=mp_context,
         cleanup=cleanup,
+        timer=timer,
     )
-    timer.dump(out_dir / "timings.json")
     # TODO: Also dump peak-rss.json
     collect_system_specs_and_dump_config(ctx.params)
 
@@ -1837,7 +1848,17 @@ def _multiround(
 
     # Build the index with defaults
     if build_idx:
-        _build_idx(out_dir, method=idx_method, n_clusters=idx_n_clusters)
+        timer.init_timing("build-ivf-idx")
+        _build_idx(
+            out_dir,
+            method=idx_method,
+            n_clusters=idx_n_clusters,
+            monitor_rss=False,
+            timing=False,
+        )
+        timer.end_timing("build-ivf-idx", console)
+    timer.end_timing("total", console, indent=False)
+    timer.dump(out_dir / "timings.json")
 
 
 @app.command("fps-info", rich_help_panel="Fingerprints")
@@ -2225,6 +2246,38 @@ def _split_fps(
     )
 
 
+@app.command("ls-idx", hidden=True)
+def _ls_idx(
+    out_dir: Annotated[
+        Path,
+        Argument(help="Output dir with build-idx-<hash> index dirs"),
+    ],
+) -> None:
+    r"""List the index dirs in an output dir, together with their build configs"""
+    import json
+
+    from rich.markup import escape
+
+    from bblean._console import get_console
+    from bblean.ivf import IDX_DIR_PREFIX, CONFIG_FILE_NAME
+
+    console = get_console()
+    idx_dirs = sorted(
+        d
+        for d in out_dir.glob(f"{IDX_DIR_PREFIX}*")
+        if (d / CONFIG_FILE_NAME).is_file()
+    )
+    if not idx_dirs:
+        console.print(f"No index dirs found in {escape(str(out_dir))}")
+        return
+    for idx_dir in idx_dirs:
+        with open(idx_dir / CONFIG_FILE_NAME, mode="rt", encoding="utf-8") as f:
+            config = json.load(f)
+        console.print(f"[bold]{idx_dir.name}[/bold]")
+        for key, value in config.items():
+            console.print(f"    [cyan]{key}[/cyan]: {escape(str(value))}")
+
+
 @app.command("query-idx", hidden=True)
 def _query_idx(
     idx_path: Annotated[
@@ -2255,13 +2308,22 @@ def _query_idx(
         str,
         Option("-f", "--fp-kind"),
     ] = DEFAULTS.fp_kind,
+    hash_prefix: Annotated[
+        str | None,
+        Option(
+            "--hash",
+            help="Start of the hash of the index dir (build-idx-<hash>), required if"
+            " there are several",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
     from bblean._console import get_console
     from bblean.fingerprints import fps_from_smiles
     from bblean.ivf import IVFIndex
 
     console = get_console()
-    index = IVFIndex(idx_path)
+    index = IVFIndex(idx_path, hash_prefix=hash_prefix)
     query_fp = fps_from_smiles([query], kind=fp_kind, n_features=n_features, pack=True)[
         0
     ]
@@ -2316,8 +2378,8 @@ def _build_idx(
     clusters_path: Annotated[
         Path,
         Argument(
-            help="Path to a clusters.pkl file, or a dir with clusters.pkl or compact"
-            " cluster-idxs.npy + cluster-offsets.npy files"
+            help="Dir with compact cluster-idxs.npy + cluster-offsets.npy and"
+            " cluster-centroids-packed.npy files"
         ),
     ],
     fps_path: Annotated[
@@ -2353,7 +2415,7 @@ def _build_idx(
     split_large_clusters: Annotated[
         bool,
         Option("--split-large-clusters/--no-split-large-clusters"),
-    ] = False,
+    ] = True,
     centrals: Annotated[
         str,
         Option(
@@ -2369,7 +2431,7 @@ def _build_idx(
             " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<num>"
             " (num summaries per coarse cluster, e.g. coarse-summary-4)",
         ),
-    ] = "coarse-cluster-medoid",
+    ] = "coarse-summary-64",
     compact_index: Annotated[
         bool,
         Option(
@@ -2378,6 +2440,27 @@ def _build_idx(
             " slower search",
         ),
     ] = True,
+    monitor_rss: Annotated[
+        bool,
+        Option(
+            "--monitor-mem/--no-monitor-mem",
+            help="Monitor RAM used by all processes",
+            rich_help_panel="Advanced",
+        ),
+    ] = True,
+    monitor_rss_interval_s: Annotated[
+        float,
+        Option(
+            "--monitor-mem-seconds",
+            help="Interval in seconds for RAM monitoring",
+            rich_help_panel="Debug",
+            hidden=True,
+        ),
+    ] = 1.0,
+    timing: Annotated[
+        bool,
+        Option("--timing/--no-timing", hidden=True),
+    ] = True,
     verbose: Annotated[
         bool,
         Option("--verbose/--no-verbose"),
@@ -2385,7 +2468,12 @@ def _build_idx(
 ) -> None:
     import numpy as np
     from bblean.utils import _has_files_or_valid_symlinks, _load_compact_clusters
-    from bblean.ivf import build_index_dir, _calc_central
+    from bblean.ivf import (
+        build_index_dir,
+        _calc_central,
+        IDX_DIR_PREFIX,
+        CONFIG_FILE_NAME,
+    )
 
     from bblean._console import get_console
 
@@ -2393,6 +2481,9 @@ def _build_idx(
     if centrals not in ("centroid", "medoid"):
         raise ValueError("--centrals must be 'centroid' or 'medoid'")
     clusters_dir = _get_compact_clusters_dir(clusters_path)
+    timer = Timer()
+    if timing:
+        timer.init_timing("total")
     cluster_idxs, cluster_offsets = _load_compact_clusters(clusters_dir, "cluster")
     centroids_packed = np.load(
         clusters_dir / "cluster-centroids-packed.npy", mmap_mode="r"
@@ -2431,8 +2522,15 @@ def _build_idx(
         msg = "Smiles won't be returned when searching index, please use --smiles"
         warnings.warn(msg)
 
+    # The index is built in a temporary dir, and moved to build-idx-<hash> at the end.
     # Multiple fps files are merged into a temporary file, deleted after the build
     with tempfile.TemporaryDirectory(dir=clusters_dir) as tmp_dir:
+        tmp_idx_dir = Path(tmp_dir) / "idx"
+        tmp_idx_dir.mkdir()
+        if monitor_rss:
+            monitor_process = launch_monitor_rss_daemon(
+                tmp_idx_dir / "monitor-rss.csv", monitor_rss_interval_s
+            )
         if len(fps_files) > 1:
             merged_fps_file = Path(tmp_dir) / "merged-fps.npy"
             with console.status(
@@ -2465,7 +2563,7 @@ def _build_idx(
 
         with console.status("[italic]Building IVF index...[/italic]", spinner="dots"):
             build_index_dir(
-                clusters_dir,
+                tmp_idx_dir,
                 cluster_idxs,
                 cluster_offsets,
                 fine_cluster_centrals,
@@ -2479,8 +2577,21 @@ def _build_idx(
                 split_large_clusters=split_large_clusters,
                 search_routing_method=search_routing_method,
                 compact_index=compact_index,
+                extra_config={
+                    "fine_cluster_centrals": centrals,
+                    "has_smiles": bool(smiles_files),
+                },
             )
         del fps
+        if monitor_rss:
+            monitor_process.terminate()
+            monitor_process.join()
+        config_bytes = (tmp_idx_dir / CONFIG_FILE_NAME).read_bytes()
+        config_hash = hashlib.sha256(config_bytes).hexdigest()[:12]
+        idx_dir = clusters_dir / (IDX_DIR_PREFIX + config_hash)
+        if idx_dir.exists():
+            shutil.rmtree(idx_dir)
+        tmp_idx_dir.rename(idx_dir)
 
     with console.status("[italic]Saving inputs...[/italic]", spinner="dots"):
         if symlink_fps:
@@ -2491,7 +2602,12 @@ def _build_idx(
             inferred_smiles_path.mkdir()
             for file in smiles_files:
                 (inferred_smiles_path / file.name).symlink_to(file.resolve())
-    console.print("Successfully built IVF index")
+    console.print(f"Successfully built IVF index in {idx_dir}")
+    if timing:
+        timer.end_timing("total", console, indent=False)
+        timer.dump(idx_dir / "timings.json")
+    if monitor_rss:
+        console.print_peak_mem(idx_dir, indent=False)
 
 
 @app.command("fps-shuffle", rich_help_panel="Fingerprints")

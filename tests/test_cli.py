@@ -505,3 +505,162 @@ EXPECT_MULTIROUND_CLUSTERS = [
     [130],
     [131],
 ]
+
+
+def _write_fake_fps_and_smiles(dir: Path, num: int) -> None:
+    fps = make_fake_fingerprints(num, n_features=2048, seed=4321, pack=True)
+    np.save(dir / "fingerprints.npy", fps)
+    lines = [f"{'C' * (i % 7 + 1)}\n" for i in range(num)]
+    (dir / "molecules.smi").write_text("".join(lines))
+
+
+def test_build_idx_and_query_idx(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    runner = CliRunner()
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir()
+    _write_fake_fps_and_smiles(in_dir, 500)
+    out_dir = tmp_path / "output"
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            str(in_dir / "fingerprints.npy"),
+            "-o",
+            str(out_dir),
+            "--compact-cluster-files",
+            "--no-monitor-mem",
+        ],
+    )
+    assert result.exit_code == 0
+
+    build_args = ["build-idx", str(out_dir), "--no-monitor-mem", "--no-verbose"]
+    result = runner.invoke(app, build_args)
+    assert result.exit_code == 0
+    idx_dirs = sorted(out_dir.glob("build-idx-*"))
+    assert len(idx_dirs) == 1
+    first_idx_dir = idx_dirs[0]
+    config_bytes = (first_idx_dir / "build-idx-config.json").read_bytes()
+    config_hash = hashlib.sha256(config_bytes).hexdigest()[:12]
+    assert first_idx_dir.name == f"build-idx-{config_hash}"
+    config = json.loads(config_bytes)
+    assert config["has_smiles"] is False
+    assert config["search_routing_method"] == "coarse-summary-64"
+    assert "total" in json.loads((first_idx_dir / "timings.json").read_text())
+    assert not (first_idx_dir / "monitor-rss.csv").exists()
+
+    # An identical config overwrites the existing index dir
+    (first_idx_dir / "timings.json").unlink()
+    result = runner.invoke(app, build_args)
+    assert result.exit_code == 0
+    assert sorted(out_dir.glob("build-idx-*")) == [first_idx_dir]
+    assert (first_idx_dir / "timings.json").is_file()
+
+    result = runner.invoke(
+        app,
+        [
+            "build-idx",
+            str(out_dir),
+            "--method",
+            "kmeans",
+            "--search-routing-method",
+            "coarse-cluster-medoid",
+            "-s",
+            str(in_dir / "molecules.smi"),
+            "--monitor-mem-seconds",
+            "0.01",
+            "--no-verbose",
+        ],
+    )
+    assert result.exit_code == 0
+    idx_dirs = sorted(out_dir.glob("build-idx-*"))
+    assert len(idx_dirs) == 2
+    second_idx_dir = next(d for d in idx_dirs if d != first_idx_dir)
+    config = json.loads((second_idx_dir / "build-idx-config.json").read_text())
+    assert config["has_smiles"] is True
+    assert config["method"] == "kmeans"
+    assert not list(out_dir.glob("tmp*"))
+
+    query_args = ["query-idx", "-s", "CCO", "-k", "2"]
+    result = runner.invoke(app, query_args[:1] + [str(out_dir)] + query_args[1:])
+    assert result.exit_code != 0
+    assert "Several index dirs" in str(result.exception)
+    second_hash = second_idx_dir.name.removeprefix("build-idx-")
+    result = runner.invoke(
+        app,
+        query_args[:1] + [str(out_dir), "--hash", second_hash[:6]] + query_args[1:],
+    )
+    assert result.exit_code == 0
+    assert "SearchResult" in result.output
+    result = runner.invoke(app, query_args[:1] + [str(first_idx_dir)] + query_args[1:])
+    assert result.exit_code == 0
+    assert "SearchResult" in result.output
+
+    result = runner.invoke(app, ["ls-idx", str(out_dir)])
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert first_idx_dir.name in lines
+    assert second_idx_dir.name in lines
+    assert "    method: kmeans" in lines
+    assert "    has_smiles: True" in lines
+
+
+def test_run_build_idx_is_timed(tmp_path: Path) -> None:
+    import json
+
+    runner = CliRunner()
+    fps = make_fake_fingerprints(300, n_features=2048, seed=4321, pack=True)
+    np.save(tmp_path / "fingerprints.npy", fps)
+    out_dir = tmp_path / "output"
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            str(tmp_path / "fingerprints.npy"),
+            "-o",
+            str(out_dir),
+            "--build-idx",
+            "--no-monitor-mem",
+        ],
+    )
+    assert result.exit_code == 0
+    timings = json.loads((out_dir / "timings.json").read_text())
+    assert 0 < timings["build-ivf-idx"] < timings["total"]
+    idx_dirs = list(out_dir.glob("build-idx-*"))
+    assert len(idx_dirs) == 1
+    # The run's own timer covers the build, build-idx doesn't time itself
+    assert not (idx_dirs[0] / "timings.json").exists()
+
+
+def test_multiround_build_idx_is_timed(tmp_path: Path) -> None:
+    import json
+
+    runner = CliRunner()
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir()
+    for seed in range(1, 5):
+        fps = make_fake_fingerprints(100, n_features=2048, seed=seed, pack=True)
+        np.save(in_dir / f"fps.{seed}.npy", fps)
+    out_dir = tmp_path / "output"
+    result = runner.invoke(
+        app,
+        [
+            "multiround",
+            str(in_dir),
+            "-o",
+            str(out_dir),
+            "--ps",
+            "1",
+            "--build-idx",
+            "--no-monitor-mem",
+            "--no-verbose",
+        ],
+    )
+    assert result.exit_code == 0
+    timings = json.loads((out_dir / "timings.json").read_text())
+    expect_labels = {"total", "round-1", "round-2", "round-3", "build-ivf-idx"}
+    assert set(timings) == expect_labels
+    assert timings["build-ivf-idx"] < timings["total"]
+    assert len(list(out_dir.glob("build-idx-*"))) == 1

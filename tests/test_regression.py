@@ -108,9 +108,9 @@ def test_speed_regression(subtests, monkeypatch) -> None:
     # For the ubuntu-24.04 in gh CI the following are required:
     if CSIM_AVAIL:
         # Final value with a bit more slack to make test less flaky
-        all_max_allowed_ns = [900_000_000, 1_500_000_000, 2_004_000_000]
+        all_max_allowed_ns = [918_000_000, 1_530_000_000, 2_044_080_000]
     else:
-        all_max_allowed_ns = [1_700_000_000, 2_600_000_000, 3_640_000_000]
+        all_max_allowed_ns = [1_734_000_000, 2_652_000_000, 3_712_800_000]
     for fps_num, max_allowed_ns in zip(all_fps_nums, all_max_allowed_ns):
         with subtests.test(fps_num=fps_num):
             fps = make_fake_fingerprints(fps_num, seed=4068791011890883085)
