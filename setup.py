@@ -85,7 +85,9 @@ if build_extensions:
             include_dirs=[pybind11.get_include()],
             language="c++",
             cxx_std=17,
-            extra_compile_args=extra_compile_args,
+            # Index files are written with std::thread workers
+            extra_compile_args=extra_compile_args + ([] if WIN else ["-pthread"]),
+            extra_link_args=[] if WIN else ["-pthread"],
         ),
     ]
 

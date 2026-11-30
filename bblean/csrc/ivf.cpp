@@ -1,19 +1,31 @@
-// Routing of queries to coarse clusters with summaries (bblean.ivf)
+// Routing of queries to coarse clusters with summaries, search of the coarse
+// clusters, and writing of the index files (bblean.ivf)
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl/filesystem.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "kernels.hpp"
 
 namespace py = pybind11;
+namespace fs = std::filesystem;
 
 template <typename T>
 using CArrayForcecast =
@@ -386,6 +398,657 @@ py::tuple calc_query_candidates_and_sims_compact(
     return py::make_tuple(candidates_out, sims_out);
 }
 
+// Each worker thread processes this many coarse clusters per batch (on
+// average), the outputs of a batch are written once all of them are processed
+constexpr size_t kCoarseClustersPerThreadInBatch = 4;
+
+// Room is reserved in the headers of streamed .npy files for this many rows,
+// same as bblean.utils._NpyStreamWriter
+constexpr uint64_t kNpyMaxRows = 10000000000000000000ULL;
+
+template <typename T>
+const char* npy_descr();
+template <>
+const char* npy_descr<uint8_t>() {
+    return "|u1";
+}
+template <>
+const char* npy_descr<uint16_t>() {
+    return "<u2";
+}
+template <>
+const char* npy_descr<int64_t>() {
+    return "<i8";
+}
+template <>
+const char* npy_descr<float>() {
+    return "<f4";
+}
+
+// Header dict of a .npy file of a C-ordered array
+std::string npy_header_dict(const char* descr,
+                            const std::vector<uint64_t>& shape) {
+    std::string shape_str = "(" + std::to_string(shape[0]);
+    for (size_t i = 1; i < shape.size(); ++i) {
+        shape_str += ", " + std::to_string(shape[i]);
+    }
+    shape_str += shape.size() == 1 ? ",)" : ")";
+    return std::string("{'descr': '") + descr +
+           "', 'fortran_order': False, 'shape': " + shape_str + ", }";
+}
+
+// Length of a header (a multiple of 64 bytes) with room for header_dict
+size_t npy_header_len(const std::string& header_dict) {
+    return 64 * ((header_dict.size() + 11 + 63) / 64);
+}
+
+// NPY format 1.0 header: magic string, version, little endian uint16 length of
+// the rest, header_dict padded with spaces to header_len, newline
+std::string npy_header(const std::string& header_dict, size_t header_len) {
+    const size_t rest_len = header_len - 10;
+    std::string header = "\x93NUMPY";
+    header += '\x01';
+    header += '\x00';
+    header += static_cast<char>(rest_len & 0xff);
+    header += static_cast<char>(rest_len >> 8);
+    header += header_dict;
+    header.append(rest_len - 1 - header_dict.size(), ' ');
+    header += '\n';
+    return header;
+}
+
+// Writes a .npy file chunk by chunk, without knowing its length beforehand.
+// Same as bblean.utils._NpyStreamWriter: the header is written with room for
+// any number of rows, and rewritten with the actual shape on close(). Chunks
+// are concatenated along the first axis, row_shape is the shape of each row
+// (empty for 1D arrays)
+template <typename T>
+class NpyStreamWriter {
+   public:
+    explicit NpyStreamWriter(const fs::path& path,
+                             std::vector<uint64_t> row_shape = {})
+        : path_(path), row_shape_(std::move(row_shape)) {
+        for (uint64_t dim : row_shape_) {
+            row_size_ *= dim;
+        }
+        header_len_ = npy_header_len(header_dict(kNpyMaxRows));
+        file_.open(path_, std::ios::binary);
+        file_ << npy_header(header_dict(0), header_len_);
+        check();
+    }
+
+    uint64_t num_values() const { return num_values_; }
+
+    void write(const std::vector<T>& values) {
+        file_.write(reinterpret_cast<const char*>(values.data()),
+                    static_cast<std::streamsize>(values.size() * sizeof(T)));
+        check();
+        num_values_ += values.size();
+    }
+
+    void close() {
+        if (num_values_ % row_size_ != 0) {
+            throw std::runtime_error("Incomplete row written to " +
+                                     path_.string());
+        }
+        file_.seekp(0);
+        file_ << npy_header(header_dict(num_values_ / row_size_), header_len_);
+        file_.close();
+        check();
+    }
+
+   private:
+    std::string header_dict(uint64_t num_rows) const {
+        std::vector<uint64_t> shape{num_rows};
+        shape.insert(shape.end(), row_shape_.begin(), row_shape_.end());
+        return npy_header_dict(npy_descr<T>(), shape);
+    }
+
+    void check() const {
+        if (!file_) {
+            throw std::runtime_error("Failed to write " + path_.string());
+        }
+    }
+
+    fs::path path_;
+    std::vector<uint64_t> row_shape_;
+    uint64_t row_size_ = 1;
+    uint64_t num_values_ = 0;
+    size_t header_len_;
+    std::ofstream file_;
+};
+
+// Writes the .npy file of the (num_bits, num_summaries) uint8 summary bit
+// frequencies, one block of consecutive summaries (columns) at a time
+class SummaryBitFreqsWriter {
+   public:
+    SummaryBitFreqsWriter(const fs::path& path, uint64_t num_bits,
+                          uint64_t num_summaries)
+        : path_(path), num_bits_(num_bits), num_summaries_(num_summaries) {
+        const std::string header_dict =
+            npy_header_dict("|u1", {num_bits, num_summaries});
+        header_len_ = npy_header_len(header_dict);
+        file_.open(path_, std::ios::binary);
+        file_ << npy_header(header_dict, header_len_);
+        if (num_bits * num_summaries != 0) {
+            file_.seekp(static_cast<std::streamoff>(
+                header_len_ + num_bits * num_summaries - 1));
+            file_.put('\0');
+        }
+        check();
+    }
+
+    // block holds the frequencies of summaries first:first + block_size, with
+    // shape (num_bits, block_size)
+    void write(const std::vector<uint8_t>& block, uint64_t first,
+               uint64_t block_size) {
+        for (uint64_t b = 0; b < num_bits_; ++b) {
+            file_.seekp(static_cast<std::streamoff>(
+                header_len_ + b * num_summaries_ + first));
+            file_.write(reinterpret_cast<const char*>(block.data()) +
+                            b * block_size,
+                        static_cast<std::streamsize>(block_size));
+        }
+        check();
+    }
+
+    void close() {
+        file_.close();
+        check();
+    }
+
+   private:
+    void check() const {
+        if (!file_) {
+            throw std::runtime_error("Failed to write " + path_.string());
+        }
+    }
+
+    fs::path path_;
+    uint64_t num_bits_;
+    uint64_t num_summaries_;
+    size_t header_len_;
+    std::ofstream file_;
+};
+
+template <typename T>
+void write_npy(const fs::path& path, const std::vector<T>& values) {
+    NpyStreamWriter<T> writer(path);
+    writer.write(values);
+    writer.close();
+}
+
+// How the index files of the coarse clusters are built, see
+// write_coarse_cluster_files
+struct CoarseClusterFilesConfig {
+    size_t n_bytes;
+    bool compact_index;
+    bool central_is_medoid;
+    size_t summaries_per_coarse_cluster;
+    size_t summary_sample_size_factor;
+    size_t summary_num_passes;
+};
+
+// Index data of one coarse cluster. Only the fields used by the config are
+// filled
+struct CoarseClusterData {
+    std::vector<uint8_t> fps;
+    std::vector<uint8_t> gaps;
+    std::vector<uint16_t> gap_escapes;
+    std::vector<uint16_t> popcounts;
+    std::vector<uint8_t> central;
+    // Shape (num_bits, num_summaries)
+    std::vector<uint8_t> summary_bit_freqs;
+    std::vector<int64_t> summary_sizes;
+    std::vector<float> summary_mean_popcounts;
+};
+
+// Encodes the n fps as the gaps between their on bits. Equivalent to
+// bblean.ivf._encode_fps_as_gaps
+void encode_fps_as_gaps(const uint8_t* fps, size_t n, size_t n_bytes,
+                        CoarseClusterData& data) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* row = fps + i * n_bytes;
+        int64_t prev_position = -1;
+        uint16_t popcount = 0;
+        for (size_t k = 0; k < n_bytes; ++k) {
+            if (row[k] == 0) {
+                continue;
+            }
+            // np.unpackbits order, the highest bit of a byte comes first
+            for (int b = 7; b >= 0; --b) {
+                if (((row[k] >> b) & 1) == 0) {
+                    continue;
+                }
+                const int64_t position = static_cast<int64_t>(8 * k) + 7 - b;
+                const int64_t gap = position - prev_position;
+                prev_position = position;
+                ++popcount;
+                if (gap > std::numeric_limits<uint8_t>::max()) {
+                    data.gaps.push_back(0);
+                    data.gap_escapes.push_back(static_cast<uint16_t>(gap));
+                } else {
+                    data.gaps.push_back(static_cast<uint8_t>(gap));
+                }
+            }
+        }
+        data.popcounts.push_back(popcount);
+    }
+}
+
+// Counts of the bits of the fps of each label, with shape
+// (num_labels, 8 * n_bytes), and number of fps of each label. Bits are indexed
+// by their position p in bblean::for_each_set_bit
+std::pair<std::vector<uint64_t>, std::vector<int64_t>> label_bit_counts(
+    const uint8_t* fps, size_t n, size_t n_bytes, const int64_t* labels,
+    size_t num_labels) {
+    const size_t num_bits = 8 * n_bytes;
+    std::vector<uint64_t> counts(num_labels * num_bits, 0);
+    std::vector<int64_t> sizes(num_labels, 0);
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t* label_counts = counts.data() + labels[i] * num_bits;
+        bblean::for_each_set_bit(fps + i * n_bytes, n_bytes,
+                                 [&](int p) { ++label_counts[p]; });
+        ++sizes[labels[i]];
+    }
+    return {counts, sizes};
+}
+
+// Packed majority vote centroid of n fps, from the counts of their bits
+// (indexed as in label_bit_counts). Equivalent to
+// bblean.similarity.centroid_from_sum
+std::vector<uint8_t> centroid_from_counts(const uint64_t* counts, int64_t n,
+                                          size_t n_bytes) {
+    std::vector<uint8_t> centroid(n_bytes, 0);
+    for (size_t p = 0; p < 8 * n_bytes; ++p) {
+        if (bblean::centroid_value(counts[p], n) != 0) {
+            centroid[p >> 3] |= static_cast<uint8_t>(1 << (p & 7));
+        }
+    }
+    return centroid;
+}
+
+// Packed iSIM medoid of n fps. Equivalent to bblean.similarity.jt_isim_medoid
+std::vector<uint8_t> isim_medoid(const uint8_t* fps, size_t n,
+                                 size_t n_bytes) {
+    if (n == 0) {
+        throw std::invalid_argument("Size of fingerprints set must be > 0");
+    }
+    size_t medoid_idx = 0;
+    if (n >= 3) {
+        const std::vector<int64_t> labels(n, 0);
+        const std::vector<uint64_t> counts =
+            label_bit_counts(fps, n, n_bytes, labels.data(), 1).first;
+        uint64_t sum_kq = 0;
+        uint64_t sum_kqsq = 0;
+        for (uint64_t count : counts) {
+            sum_kq += count;
+            sum_kqsq += count * count;
+        }
+        // The complementary iSIM of fp i is the iSIM of the counts without the
+        // bits of fp i, sum((c - b)^2) = sum(c^2) - 2 * sum(c * b) + sum(b)
+        double min_compl_isim = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t pop = 0;
+            uint64_t counts_dot_bits = 0;
+            bblean::for_each_set_bit(fps + i * n_bytes, n_bytes, [&](int p) {
+                ++pop;
+                counts_dot_bits += counts[p];
+            });
+            const double compl_isim =
+                bblean::isim(sum_kq - pop, sum_kqsq - 2 * counts_dot_bits + pop,
+                             static_cast<int64_t>(n) - 1);
+            if (compl_isim < min_compl_isim) {
+                min_compl_isim = compl_isim;
+                medoid_idx = i;
+            }
+        }
+    }
+    const uint8_t* medoid = fps + medoid_idx * n_bytes;
+    return std::vector<uint8_t>(medoid, medoid + n_bytes);
+}
+
+// Label of the summary of each of the n fps. Equivalent to
+// bblean.ivf._split_into_summaries
+std::vector<int64_t> split_into_summaries(const uint8_t* fps, size_t n,
+                                          size_t n_bytes, size_t num_summaries,
+                                          size_t sample_size_factor,
+                                          size_t num_passes) {
+    std::vector<int64_t> labels(n, 0);
+    if (num_summaries == 1) {
+        return labels;
+    }
+    const size_t sample_size = std::min(n, num_summaries * sample_size_factor);
+    const size_t sample_stride = std::max<size_t>(1, n / sample_size);
+    std::vector<uint8_t> sample(sample_size * n_bytes);
+    for (size_t i = 0; i < sample_size; ++i) {
+        std::memcpy(sample.data() + i * n_bytes,
+                    fps + i * sample_stride * n_bytes, n_bytes);
+    }
+    std::vector<uint32_t> sample_pops(sample_size);
+    bblean::popcounts(sample.data(), sample_size, n_bytes, sample_pops.data());
+
+    // Farthest-first selection of the initial centers over the sample
+    std::vector<uint8_t> centers(num_summaries * n_bytes);
+    std::memcpy(centers.data(), fps, n_bytes);
+    std::vector<double> nearest_sims(sample_size, -1.0);
+    std::vector<double> sims(n);
+    for (size_t c = 1; c < num_summaries; ++c) {
+        bblean::jt_sims(sample.data(), sample_pops.data(), sample_size, n_bytes,
+                        centers.data() + (c - 1) * n_bytes, sims.data());
+        for (size_t i = 0; i < sample_size; ++i) {
+            nearest_sims[i] = std::max(nearest_sims[i], sims[i]);
+        }
+        const size_t farthest =
+            bblean::first_min_idx(nearest_sims.data(), sample_size);
+        std::memcpy(centers.data() + c * n_bytes,
+                    sample.data() + farthest * n_bytes, n_bytes);
+    }
+
+    // Passes of assignment and majority vote center update
+    std::vector<uint32_t> pops(n);
+    bblean::popcounts(fps, n, n_bytes, pops.data());
+    std::vector<double> best_sims(n);
+    for (size_t pass = 0; pass < num_passes; ++pass) {
+        std::fill(best_sims.begin(), best_sims.end(), -1.0);
+        for (size_t c = 0; c < num_summaries; ++c) {
+            bblean::jt_sims(fps, pops.data(), n, n_bytes,
+                            centers.data() + c * n_bytes, sims.data());
+            for (size_t i = 0; i < n; ++i) {
+                if (sims[i] > best_sims[i]) {
+                    labels[i] = static_cast<int64_t>(c);
+                    best_sims[i] = sims[i];
+                }
+            }
+        }
+        const auto [counts, sizes] =
+            label_bit_counts(fps, n, n_bytes, labels.data(), num_summaries);
+        for (size_t c = 0; c < num_summaries; ++c) {
+            if (sizes[c] != 0) {
+                const std::vector<uint8_t> center = centroid_from_counts(
+                    counts.data() + c * 8 * n_bytes, sizes[c], n_bytes);
+                std::copy(center.begin(), center.end(),
+                          centers.begin() + c * n_bytes);
+            }
+        }
+    }
+    return labels;
+}
+
+// Summaries of the n fps of a coarse cluster. Equivalent to
+// bblean.ivf._CoarseClusterSummariesWriter.write
+void calc_summaries(const uint8_t* fps, size_t n,
+                    const CoarseClusterFilesConfig& config,
+                    CoarseClusterData& data) {
+    const size_t n_bytes = config.n_bytes;
+    const size_t num_bits = 8 * n_bytes;
+    const size_t num_summaries =
+        std::min(n, config.summaries_per_coarse_cluster);
+    if (num_summaries == 0) {
+        return;
+    }
+    const std::vector<int64_t> labels = split_into_summaries(
+        fps, n, n_bytes, num_summaries, config.summary_sample_size_factor,
+        config.summary_num_passes);
+    const auto [counts, sizes] =
+        label_bit_counts(fps, n, n_bytes, labels.data(), num_summaries);
+    data.summary_bit_freqs.assign(num_bits * num_summaries, 0);
+    data.summary_sizes.assign(num_summaries, 0);
+    data.summary_mean_popcounts.assign(num_summaries, 0.0f);
+    for (size_t s = 0; s < num_summaries; ++s) {
+        if (sizes[s] == 0) {
+            continue;
+        }
+        const uint64_t* summary_counts = counts.data() + s * num_bits;
+        uint64_t popcounts_sum = 0;
+        for (size_t p = 0; p < num_bits; ++p) {
+            popcounts_sum += summary_counts[p];
+            const double freq = static_cast<double>(summary_counts[p]) /
+                                static_cast<double>(sizes[s]);
+            // Rows are in np.unpackbits order, bit p is feature p ^ 7. The
+            // rounding of nearbyint is half to even, same as np.round
+            data.summary_bit_freqs[(p ^ 7) * num_summaries + s] =
+                static_cast<uint8_t>(std::nearbyint(freq * 255));
+        }
+        data.summary_sizes[s] = sizes[s];
+        data.summary_mean_popcounts[s] = static_cast<float>(
+            static_cast<double>(popcounts_sum) / static_cast<double>(sizes[s]));
+    }
+}
+
+// Reads the n fps of a coarse cluster (at rows idxs of fps) and calculates
+// its index data
+CoarseClusterData process_coarse_cluster(const uint8_t* fps, size_t num_fps,
+                                         const int64_t* idxs, size_t n,
+                                         const CoarseClusterFilesConfig& config) {
+    const size_t n_bytes = config.n_bytes;
+    std::vector<uint8_t> coarse_fps(n * n_bytes);
+    for (size_t i = 0; i < n; ++i) {
+        if (idxs[i] < 0 || static_cast<uint64_t>(idxs[i]) >= num_fps) {
+            throw std::out_of_range("coarse_idxs out of range of the fps");
+        }
+        std::memcpy(coarse_fps.data() + i * n_bytes,
+                    fps + static_cast<size_t>(idxs[i]) * n_bytes, n_bytes);
+    }
+    CoarseClusterData data;
+    if (config.compact_index) {
+        encode_fps_as_gaps(coarse_fps.data(), n, n_bytes, data);
+    }
+    if (config.summaries_per_coarse_cluster == 0 && config.central_is_medoid) {
+        data.central = isim_medoid(coarse_fps.data(), n, n_bytes);
+    } else if (config.summaries_per_coarse_cluster == 0) {
+        const std::vector<int64_t> labels(n, 0);
+        const std::vector<uint64_t> counts =
+            label_bit_counts(coarse_fps.data(), n, n_bytes, labels.data(), 1)
+                .first;
+        data.central = centroid_from_counts(counts.data(),
+                                            static_cast<int64_t>(n), n_bytes);
+    } else {
+        calc_summaries(coarse_fps.data(), n, config, data);
+    }
+    if (!config.compact_index) {
+        data.fps = std::move(coarse_fps);
+    }
+    return data;
+}
+
+// Calls fn(j) for each j in [start, end) from num_threads threads, each thread
+// takes the next j. The first exception thrown by fn is rethrown, after all
+// threads finish
+template <typename F>
+void parallel_for(size_t start, size_t end, size_t num_threads, F&& fn) {
+    std::atomic<size_t> next{start};
+    std::exception_ptr error;
+    std::mutex error_mutex;
+    auto work = [&]() {
+        try {
+            for (size_t j = next++; j < end; j = next++) {
+                fn(j);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!error) {
+                error = std::current_exception();
+            }
+            next = end;
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t t = 1; t < num_threads; ++t) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
+
+// Writes the fps of the coarse clusters (contiguous, one coarse cluster after
+// the other) and the data used for routing queries (centrals or summaries) to
+// the index files in idx_dir. Equivalent to
+// bblean.ivf._py_write_coarse_cluster_files.
+//
+// The fps of coarse cluster j are fps[coarse_idxs[coarse_offsets[j]:
+// coarse_offsets[j + 1]]]. fps may be memory-mapped: the coarse clusters are
+// processed by num_io_threads threads at the same time, so the reads of
+// scattered rows of fps from disk are done concurrently
+void write_coarse_cluster_files(
+    const fs::path& idx_dir, const CArrayForcecast<uint8_t>& fps,
+    const CArrayForcecast<int64_t>& coarse_idxs,
+    const CArrayForcecast<int64_t>& coarse_offsets, bool compact_index,
+    const std::string& coarse_central_kind, size_t summaries_per_coarse_cluster,
+    size_t summary_sample_size_factor, size_t summary_num_passes,
+    size_t num_io_threads) {
+    if (fps.ndim() != 2 || coarse_idxs.ndim() != 1) {
+        throw std::runtime_error("fps must be 2D, and coarse_idxs 1D");
+    }
+    check_offsets(coarse_offsets, static_cast<size_t>(coarse_idxs.shape(0)),
+                  "coarse_offsets");
+    if (coarse_central_kind != "centroid" && coarse_central_kind != "medoid") {
+        throw std::invalid_argument(
+            "coarse_central_kind must be 'centroid' or 'medoid'");
+    }
+    if (summaries_per_coarse_cluster != 0 && summary_sample_size_factor == 0) {
+        throw std::invalid_argument("summary_sample_size_factor must be > 0");
+    }
+    if (num_io_threads == 0) {
+        throw std::invalid_argument("num_io_threads must be > 0");
+    }
+    const CoarseClusterFilesConfig config{
+        static_cast<size_t>(fps.shape(1)),
+        compact_index,
+        coarse_central_kind == "medoid",
+        summaries_per_coarse_cluster,
+        summary_sample_size_factor,
+        summary_num_passes};
+    const size_t n_bytes = config.n_bytes;
+    const size_t num_bits = 8 * n_bytes;
+    const size_t num_fps = static_cast<size_t>(fps.shape(0));
+    const size_t num_coarse_clusters =
+        static_cast<size_t>(coarse_offsets.shape(0)) - 1;
+    const uint8_t* fps_data = fps.data();
+    const int64_t* idxs = coarse_idxs.data();
+    const int64_t* offsets = coarse_offsets.data();
+
+    py::gil_scoped_release release;
+    std::optional<NpyStreamWriter<uint8_t>> fps_writer;
+    std::optional<NpyStreamWriter<uint8_t>> gaps_writer;
+    std::optional<NpyStreamWriter<uint16_t>> gap_escapes_writer;
+    std::optional<NpyStreamWriter<uint16_t>> popcounts_writer;
+    std::vector<int64_t> gap_offsets{0};
+    std::vector<int64_t> gap_escape_offsets{0};
+    if (compact_index) {
+        gaps_writer.emplace(idx_dir / "global-cluster-fps-gaps.npy");
+        gap_escapes_writer.emplace(idx_dir /
+                                   "global-cluster-fps-gap-escapes.npy");
+        popcounts_writer.emplace(idx_dir / "global-cluster-fps-popcounts.npy");
+    } else {
+        fps_writer.emplace(idx_dir / "global-cluster-fps-packed.npy",
+                           std::vector<uint64_t>{n_bytes});
+    }
+    std::optional<NpyStreamWriter<uint8_t>> centrals_writer;
+    std::optional<SummaryBitFreqsWriter> bit_freqs_writer;
+    std::optional<NpyStreamWriter<int64_t>> summary_sizes_writer;
+    std::optional<NpyStreamWriter<float>> summary_mean_popcounts_writer;
+    std::vector<int64_t> summary_offsets{0};
+    if (summaries_per_coarse_cluster == 0) {
+        centrals_writer.emplace(idx_dir / "global-cluster-centrals-packed.npy",
+                                std::vector<uint64_t>{n_bytes});
+    } else {
+        for (size_t j = 0; j < num_coarse_clusters; ++j) {
+            const size_t size = static_cast<size_t>(offsets[j + 1] - offsets[j]);
+            summary_offsets.push_back(
+                summary_offsets.back() +
+                static_cast<int64_t>(
+                    std::min(size, summaries_per_coarse_cluster)));
+        }
+        bit_freqs_writer.emplace(
+            idx_dir / "global-cluster-summary-bit-freqs.npy", num_bits,
+            static_cast<uint64_t>(summary_offsets.back()));
+        summary_sizes_writer.emplace(idx_dir /
+                                     "global-cluster-summary-sizes.npy");
+        summary_mean_popcounts_writer.emplace(
+            idx_dir / "global-cluster-summary-mean-popcounts.npy");
+    }
+
+    const size_t batch_size = kCoarseClustersPerThreadInBatch * num_io_threads;
+    for (size_t batch_start = 0; batch_start < num_coarse_clusters;
+         batch_start += batch_size) {
+        const size_t batch_end =
+            std::min(batch_start + batch_size, num_coarse_clusters);
+        std::vector<CoarseClusterData> batch(batch_end - batch_start);
+        parallel_for(batch_start, batch_end, num_io_threads, [&](size_t j) {
+            batch[j - batch_start] = process_coarse_cluster(
+                fps_data, num_fps, idxs + offsets[j],
+                static_cast<size_t>(offsets[j + 1] - offsets[j]), config);
+        });
+
+        for (const CoarseClusterData& data : batch) {
+            if (compact_index) {
+                gaps_writer->write(data.gaps);
+                gap_escapes_writer->write(data.gap_escapes);
+                popcounts_writer->write(data.popcounts);
+                gap_offsets.push_back(
+                    static_cast<int64_t>(gaps_writer->num_values()));
+                gap_escape_offsets.push_back(
+                    static_cast<int64_t>(gap_escapes_writer->num_values()));
+            } else {
+                fps_writer->write(data.fps);
+            }
+            if (summaries_per_coarse_cluster == 0) {
+                centrals_writer->write(data.central);
+            } else {
+                summary_sizes_writer->write(data.summary_sizes);
+                summary_mean_popcounts_writer->write(
+                    data.summary_mean_popcounts);
+            }
+        }
+        if (summaries_per_coarse_cluster != 0) {
+            // The bit frequencies of the summaries of the batch, side by side
+            const size_t first =
+                static_cast<size_t>(summary_offsets[batch_start]);
+            const size_t block_size =
+                static_cast<size_t>(summary_offsets[batch_end]) - first;
+            std::vector<uint8_t> block(num_bits * block_size);
+            size_t column = 0;
+            for (const CoarseClusterData& data : batch) {
+                const size_t num_summaries = data.summary_sizes.size();
+                for (size_t b = 0; b < num_bits; ++b) {
+                    const uint8_t* freqs =
+                        data.summary_bit_freqs.data() + b * num_summaries;
+                    std::copy(freqs, freqs + num_summaries,
+                              block.begin() + b * block_size + column);
+                }
+                column += num_summaries;
+            }
+            bit_freqs_writer->write(block, first, block_size);
+        }
+    }
+
+    if (compact_index) {
+        gaps_writer->close();
+        gap_escapes_writer->close();
+        popcounts_writer->close();
+        write_npy(idx_dir / "global-cluster-fps-gap-offsets.npy", gap_offsets);
+        write_npy(idx_dir / "global-cluster-fps-gap-escape-offsets.npy",
+                  gap_escape_offsets);
+    } else {
+        fps_writer->close();
+    }
+    if (summaries_per_coarse_cluster == 0) {
+        centrals_writer->close();
+    } else {
+        bit_freqs_writer->close();
+        summary_sizes_writer->close();
+        summary_mean_popcounts_writer->close();
+        write_npy(idx_dir / "global-cluster-summary-offsets.npy",
+                  summary_offsets);
+    }
+}
+
 PYBIND11_MODULE(_cpp_ivf, m) {
     m.doc() = "IVF index routing";
     m.def("calc_coarse_cluster_summary_scores",
@@ -409,4 +1072,13 @@ PYBIND11_MODULE(_cpp_ivf, m) {
           py::arg("fp_gap_offsets"), py::arg("fp_gap_escape_offsets"),
           py::arg("original_fp_idxs"), py::arg("coarse_cluster_offsets"),
           py::arg("selected_coarse_clusters"), py::arg("query_fp_packed"));
+    m.def("write_coarse_cluster_files", &write_coarse_cluster_files,
+          "Write the fps of the coarse clusters and their routing data to the"
+          " index files",
+          py::arg("idx_dir"), py::arg("fps"), py::arg("coarse_idxs"),
+          py::arg("coarse_offsets"), py::arg("compact_index"),
+          py::arg("coarse_central_kind"),
+          py::arg("summaries_per_coarse_cluster"),
+          py::arg("summary_sample_size_factor"), py::arg("summary_num_passes"),
+          py::arg("num_io_threads"));
 }

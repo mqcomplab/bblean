@@ -51,6 +51,66 @@ def test_cpp_query_candidates_and_sims_match_python() -> None:
         np.testing.assert_array_equal(actual[1], expect[1])
 
 
+@pytest.mark.parametrize("compact_index", [True, False])
+@pytest.mark.parametrize(
+    "coarse_central_kind, summaries_per_coarse_cluster",
+    [
+        ("centroid", 0),
+        ("medoid", 0),
+        ("centroid", 1),
+        ("centroid", 3),
+        ("centroid", 64),
+    ],
+)
+def test_cpp_write_coarse_cluster_files_match_python(
+    tmp_path: Path,
+    compact_index: bool,
+    coarse_central_kind: str,
+    summaries_per_coarse_cluster: int,
+) -> None:
+    _cpp_ivf = pytest.importorskip("bblean._cpp_ivf")
+    from bblean.ivf import _py_write_coarse_cluster_files
+
+    rng = np.random.default_rng(0)
+    num_fps = 3000
+    # Sparse rows give gaps that need escapes, and some rows are empty
+    fps = np.packbits(rng.random((num_fps, 2048)) < 0.02, axis=1)
+    fps[::97] = 0
+    coarse_idxs = rng.permutation(num_fps).astype(np.int64)
+    # Coarse clusters of 1 and 2 fps, and more coarse clusters than fit in a batch
+    # of the C++ writer
+    cuts = np.unique(rng.integers(8, num_fps, size=40))
+    offsets = np.concatenate([[0, 1, 3, 8], cuts, [num_fps]])
+    if coarse_central_kind != "medoid":
+        # Empty coarse cluster, medoids are undefined for them
+        offsets = np.concatenate([offsets[:5], offsets[4:]])
+    offsets = offsets.astype(np.int64)
+    args = (
+        fps,
+        coarse_idxs,
+        offsets,
+        compact_index,
+        coarse_central_kind,
+        summaries_per_coarse_cluster,
+        64,
+        2,
+    )
+    expect_dir = tmp_path / "python"
+    expect_dir.mkdir()
+    _py_write_coarse_cluster_files(expect_dir, *args, 1)
+    for num_io_threads in (1, 3):
+        actual_dir = tmp_path / f"cpp-{num_io_threads}"
+        actual_dir.mkdir()
+        _cpp_ivf.write_coarse_cluster_files(actual_dir, *args, num_io_threads)
+        expect_names = sorted(f.name for f in expect_dir.iterdir())
+        assert sorted(f.name for f in actual_dir.iterdir()) == expect_names
+        for name in expect_names:
+            expect = np.load(expect_dir / name)
+            actual = np.load(actual_dir / name)
+            assert actual.dtype == expect.dtype
+            np.testing.assert_array_equal(actual, expect, strict=True)
+
+
 def test_compact_query_candidates_and_sims_match_packed() -> None:
     from bblean.ivf import (
         _encode_fps_as_gaps,

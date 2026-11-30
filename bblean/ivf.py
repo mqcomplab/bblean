@@ -23,7 +23,7 @@ from numpy.typing import NDArray
 from bblean.bitbirch import BitBirch
 from bblean.greedy_heuristic_clustering import compact_greedy_heuristic_clustering
 from bblean.smiles import iter_smiles_from_paths
-from bblean.utils import _NpyStreamWriter, _env_var_is_on
+from bblean.utils import _NpyStreamWriter, _env_var_is_on, _num_avail_cpus
 from bblean.similarity import jt_sim_packed, jt_isim_medoid, centroid_from_sum
 from bblean.fingerprints import pack_fingerprints, unpack_fingerprints
 
@@ -302,17 +302,11 @@ def _split_into_summaries(
     return labels
 
 
-def _write_coarse_cluster_summaries(
-    idx_dir: Path,
-    fps: NDArray[np.uint8],
-    coarse_idxs: NDArray[np.int64],
-    coarse_offsets: NDArray[np.int64],
-    summaries_per_coarse_cluster: int,
-) -> None:
+class _CoarseClusterSummariesWriter:
     r"""Split each coarse cluster into summaries_per_coarse_cluster summaries
 
-    Coarse clusters with fewer fps than summaries_per_coarse_cluster get one summary
-    per fp.
+    Coarse clusters are written one at a time, in order, with ``write``. Coarse
+    clusters with fewer fps than summaries_per_coarse_cluster get one summary per fp.
 
     Each summary is stored as its number of fps, the mean popcount of its fps, and
     the frequency of each bit among its fps, quantized to uint8 (255 = 1.0). Bit
@@ -320,46 +314,101 @@ def _write_coarse_cluster_summaries(
     on bits of a query are contiguous. Summaries of coarse cluster ``j`` are
     ``summary_offsets[j]:summary_offsets[j + 1]``
     """
-    nums_summaries = np.minimum(np.diff(coarse_offsets), summaries_per_coarse_cluster)
-    summary_offsets = np.concatenate([[0], np.cumsum(nums_summaries)]).astype(np.int64)
-    total_num_summaries = int(summary_offsets[-1])
-    num_bits = fps.shape[1] * 8
-    bit_freqs = np.lib.format.open_memmap(
-        idx_dir / "global-cluster-summary-bit-freqs.npy",
-        mode="w+",
-        dtype=np.uint8,
-        shape=(num_bits, total_num_summaries),
-    )
-    summary_sizes = np.zeros(total_num_summaries, dtype=np.int64)
-    summary_mean_popcounts = np.zeros(total_num_summaries, dtype=np.float32)
-    for j, (start, end) in enumerate(itertools.pairwise(coarse_offsets)):
-        num_summaries = int(nums_summaries[j])
+
+    def __init__(
+        self,
+        idx_dir: Path,
+        coarse_offsets: NDArray[np.int64],
+        summaries_per_coarse_cluster: int,
+        num_bits: int,
+        sample_size_factor: int,
+        num_passes: int,
+    ) -> None:
+        self._idx_dir = idx_dir
+        self._summaries_per_coarse_cluster = summaries_per_coarse_cluster
+        self._sample_size_factor = sample_size_factor
+        self._num_passes = num_passes
+        nums_summaries = np.minimum(
+            np.diff(coarse_offsets), summaries_per_coarse_cluster
+        )
+        self._summary_offsets = np.concatenate(
+            [[0], np.cumsum(nums_summaries)]
+        ).astype(np.int64)
+        total_num_summaries = int(self._summary_offsets[-1])
+        self._bit_freqs = np.lib.format.open_memmap(
+            idx_dir / "global-cluster-summary-bit-freqs.npy",
+            mode="w+",
+            dtype=np.uint8,
+            shape=(num_bits, total_num_summaries),
+        )
+        self._summary_sizes = np.zeros(total_num_summaries, dtype=np.int64)
+        self._summary_mean_popcounts = np.zeros(total_num_summaries, dtype=np.float32)
+        self._num_summaries_written = 0
+
+    def write(self, coarse_fps: NDArray[np.uint8]) -> None:
+        num_summaries = min(len(coarse_fps), self._summaries_per_coarse_cluster)
         if num_summaries == 0:
-            continue
-        coarse_fps = fps[coarse_idxs[start:end]]
+            return
         labels = _split_into_summaries(
             coarse_fps,
             num_summaries,
-            _SUMMARY_SAMPLE_SIZE_FACTOR,
-            _SUMMARY_NUM_PASSES,
+            self._sample_size_factor,
+            self._num_passes,
         )
-        coarse_bit_freqs = np.zeros((num_bits, num_summaries), dtype=np.uint8)
-        first = summary_offsets[j]
+        coarse_bit_freqs = np.zeros(
+            (self._bit_freqs.shape[0], num_summaries), dtype=np.uint8
+        )
+        first = self._num_summaries_written
         for label in range(num_summaries):
             members = np.unpackbits(coarse_fps[labels == label], axis=1)
             if not len(members):
                 continue
-            summary_sizes[first + label] = len(members)
-            summary_mean_popcounts[first + label] = members.sum() / len(members)
+            self._summary_sizes[first + label] = len(members)
+            self._summary_mean_popcounts[first + label] = members.sum() / len(members)
             coarse_bit_freqs[:, label] = np.round(members.mean(axis=0) * 255)
-        bit_freqs[:, first : first + num_summaries] = coarse_bit_freqs
-    bit_freqs.flush()
-    del bit_freqs
-    np.save(idx_dir / "global-cluster-summary-offsets.npy", summary_offsets)
-    np.save(idx_dir / "global-cluster-summary-sizes.npy", summary_sizes)
-    np.save(
-        idx_dir / "global-cluster-summary-mean-popcounts.npy", summary_mean_popcounts
-    )
+        self._bit_freqs[:, first : first + num_summaries] = coarse_bit_freqs
+        self._num_summaries_written += num_summaries
+
+    def __enter__(self) -> "_CoarseClusterSummariesWriter":
+        return self
+
+    def __exit__(self, exc_type: tp.Any, *args: tp.Any) -> None:
+        self._bit_freqs.flush()
+        del self._bit_freqs
+        if exc_type is not None:
+            return
+        idx_dir = self._idx_dir
+        np.save(idx_dir / "global-cluster-summary-offsets.npy", self._summary_offsets)
+        np.save(idx_dir / "global-cluster-summary-sizes.npy", self._summary_sizes)
+        np.save(
+            idx_dir / "global-cluster-summary-mean-popcounts.npy",
+            self._summary_mean_popcounts,
+        )
+
+
+class _CoarseClusterCentralsWriter:
+    r"""Write the central (centroid or medoid) of each coarse cluster
+
+    Coarse clusters are written one at a time, in order, with ``write``
+    """
+
+    def __init__(self, idx_dir: Path, kind: str) -> None:
+        self._idx_dir = idx_dir
+        self._kind = kind
+        self._centrals: list[NDArray[np.uint8]] = []
+
+    def write(self, coarse_fps: NDArray[np.uint8]) -> None:
+        self._centrals.append(_calc_central(coarse_fps, self._kind))
+
+    def __enter__(self) -> "_CoarseClusterCentralsWriter":
+        return self
+
+    def __exit__(self, exc_type: tp.Any, *args: tp.Any) -> None:
+        if exc_type is None:
+            np.save(
+                self._idx_dir / "global-cluster-centrals-packed.npy",
+                np.vstack(self._centrals),
+            )
 
 
 @dataclasses.dataclass
@@ -422,20 +471,6 @@ def _write_smiles_bytes_and_offsets_in_chunks(
             )
 
 
-def _write_coarse_cluster_ordered_fps(
-    fps: NDArray[np.uint8],
-    coarse_idxs: NDArray[np.int64],
-    coarse_offsets: NDArray[np.int64],
-    path: Path,
-) -> None:
-    r"""Write fps reordered so each coarse cluster is contiguous, one at a time"""
-    out = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint8, shape=fps.shape)
-    for start, end in itertools.pairwise(coarse_offsets):
-        out[start:end] = fps[coarse_idxs[start:end]]
-    out.flush()
-    del out
-
-
 def _encode_fps_as_gaps(
     fps: NDArray[np.uint8],
 ) -> tuple[NDArray[np.uint8], NDArray[np.uint16], NDArray[np.uint16]]:
@@ -458,47 +493,114 @@ def _encode_fps_as_gaps(
     return gap_bytes, gaps[gap_is_escaped].astype(np.uint16), popcounts
 
 
-def _write_coarse_cluster_ordered_fps_as_gaps(
+class _CoarseClusterGapsWriter:
+    r"""Write fps so each coarse cluster is contiguous, in compact format
+
+    Coarse clusters are written one at a time, in order, with ``write``. See
+    ``_encode_fps_as_gaps`` for the format. The gaps (and gap escapes) of coarse
+    cluster ``j`` are ``gaps[gap_offsets[j]:gap_offsets[j + 1]]``
+    """
+
+    def __init__(self, idx_dir: Path) -> None:
+        self._idx_dir = idx_dir
+        self._gaps_writer = _NpyStreamWriter(
+            idx_dir / "global-cluster-fps-gaps.npy", np.uint8
+        )
+        self._escapes_writer = _NpyStreamWriter(
+            idx_dir / "global-cluster-fps-gap-escapes.npy", np.uint16
+        )
+        self._popcounts_writer = _NpyStreamWriter(
+            idx_dir / "global-cluster-fps-popcounts.npy", np.uint16
+        )
+        self._gap_offsets = [0]
+        self._gap_escape_offsets = [0]
+
+    def write(self, coarse_fps: NDArray[np.uint8]) -> None:
+        gaps, gap_escapes, popcounts = _encode_fps_as_gaps(coarse_fps)
+        self._gaps_writer.write(gaps)
+        self._escapes_writer.write(gap_escapes)
+        self._popcounts_writer.write(popcounts)
+        self._gap_offsets.append(self._gaps_writer.num_rows)
+        self._gap_escape_offsets.append(self._escapes_writer.num_rows)
+
+    def __enter__(self) -> "_CoarseClusterGapsWriter":
+        return self
+
+    def __exit__(self, exc_type: tp.Any, *args: tp.Any) -> None:
+        self._gaps_writer.__exit__(exc_type, *args)
+        self._escapes_writer.__exit__(exc_type, *args)
+        self._popcounts_writer.__exit__(exc_type, *args)
+        if exc_type is not None:
+            return
+        np.save(
+            self._idx_dir / "global-cluster-fps-gap-offsets.npy",
+            np.array(self._gap_offsets, dtype=np.int64),
+        )
+        np.save(
+            self._idx_dir / "global-cluster-fps-gap-escape-offsets.npy",
+            np.array(self._gap_escape_offsets, dtype=np.int64),
+        )
+
+
+def _py_write_coarse_cluster_files(
     idx_dir: Path,
     fps: NDArray[np.uint8],
     coarse_idxs: NDArray[np.int64],
     coarse_offsets: NDArray[np.int64],
+    compact_index: bool,
+    coarse_central_kind: str,
+    summaries_per_coarse_cluster: int,
+    summary_sample_size_factor: int,
+    summary_num_passes: int,
+    num_io_threads: int,
 ) -> None:
-    r"""Write fps reordered so each coarse cluster is contiguous, in compact format
+    r"""Write the fps of the coarse clusters and their routing data to idx_dir
 
-    See ``_encode_fps_as_gaps`` for the format. The gaps (and gap escapes) of coarse
-    cluster ``j`` are ``gaps[gap_offsets[j]:gap_offsets[j + 1]]``
+    The fps of coarse cluster ``j`` are
+    ``fps[coarse_idxs[coarse_offsets[j]:coarse_offsets[j + 1]]]``. Queries are routed
+    with the ``coarse_central_kind`` ('centroid' or 'medoid') central of each coarse
+    cluster if ``summaries_per_coarse_cluster`` is 0, otherwise with its summaries.
+    ``num_io_threads`` is only used by the C++ implementation, here the coarse
+    clusters are processed serially
     """
-    gap_offsets = [0]
-    gap_escape_offsets = [0]
-    with (
-        _NpyStreamWriter(idx_dir / "global-cluster-fps-gaps.npy", np.uint8) as gaps_w,
-        _NpyStreamWriter(
-            idx_dir / "global-cluster-fps-gap-escapes.npy", np.uint16
-        ) as escapes_w,
-        _NpyStreamWriter(
-            idx_dir / "global-cluster-fps-popcounts.npy", np.uint16
-        ) as popcounts_w,
-    ):
+    # Reading the fps of a coarse cluster is very expensive for large memory-mapped
+    # inputs, so each is read only once, and passed to both writers
+    fps_writer: _CoarseClusterGapsWriter | _NpyStreamWriter
+    if compact_index:
+        fps_writer = _CoarseClusterGapsWriter(idx_dir)
+    else:
+        fps_writer = _NpyStreamWriter(
+            idx_dir / "global-cluster-fps-packed.npy", np.uint8, (fps.shape[1],)
+        )
+    routing_writer: _CoarseClusterCentralsWriter | _CoarseClusterSummariesWriter
+    if summaries_per_coarse_cluster == 0:
+        routing_writer = _CoarseClusterCentralsWriter(idx_dir, coarse_central_kind)
+    else:
+        routing_writer = _CoarseClusterSummariesWriter(
+            idx_dir,
+            coarse_offsets,
+            summaries_per_coarse_cluster,
+            fps.shape[1] * 8,
+            summary_sample_size_factor,
+            summary_num_passes,
+        )
+    with fps_writer, routing_writer:
         for start, end in itertools.pairwise(coarse_offsets):
-            for chunk_start in range(start, end, _PREDICT_BATCH_SIZE):
-                chunk_end = min(chunk_start + _PREDICT_BATCH_SIZE, end)
-                gaps, gap_escapes, popcounts = _encode_fps_as_gaps(
-                    fps[coarse_idxs[chunk_start:chunk_end]]
-                )
-                gaps_w.write(gaps)
-                escapes_w.write(gap_escapes)
-                popcounts_w.write(popcounts)
-            gap_offsets.append(gaps_w.num_rows)
-            gap_escape_offsets.append(escapes_w.num_rows)
-    np.save(
-        idx_dir / "global-cluster-fps-gap-offsets.npy",
-        np.array(gap_offsets, dtype=np.int64),
-    )
-    np.save(
-        idx_dir / "global-cluster-fps-gap-escape-offsets.npy",
-        np.array(gap_escape_offsets, dtype=np.int64),
-    )
+            coarse_fps = fps[coarse_idxs[start:end]]
+            fps_writer.write(coarse_fps)
+            routing_writer.write(coarse_fps)
+
+
+_write_coarse_cluster_files: tp.Callable[..., None]
+if _env_var_is_on("BITBIRCH_NO_EXTENSIONS"):
+    _write_coarse_cluster_files = _py_write_coarse_cluster_files
+else:
+    try:
+        from bblean._cpp_ivf import (  # type: ignore
+            write_coarse_cluster_files as _write_coarse_cluster_files,
+        )
+    except ImportError:
+        _write_coarse_cluster_files = _py_write_coarse_cluster_files
 
 
 def build_index_dir(
@@ -519,6 +621,7 @@ def build_index_dir(
     method: str = "greedy-heuristic",
     random_state: int | None = 42,
     extra_config: dict[str, tp.Any] | None = None,
+    num_io_threads: int | None = None,
     **method_kwargs: tp.Any,
 ) -> None:
     r""":meta private:
@@ -543,7 +646,11 @@ def build_index_dir(
     cluster, 'coarse-summary-<num>' (e.g. 'coarse-summary-4') splits each coarse
     cluster into ``num`` summaries and scores the query against all of them (this
     follows Miroslav Lzicar's summary routing). ``compact_index``: Encode index in
-    a compact manner, around 4x smaller but 15-20% slower search.
+    a compact manner, around 4x smaller but 15-20% slower search. ``num_io_threads``
+    is the number of coarse clusters whose fps are read (and processed) at the same
+    time, concurrent reads of scattered rows of memory-mapped ``fps`` are much faster
+    than serial ones. By default half of the available cpus. Only used if the C++
+    extensions are available, and it does not affect the index.
 
     All parameters that affect the index, together with ``extra_config``, are saved
     to ``build-idx-config.json`` in ``idx_dir``.
@@ -580,6 +687,10 @@ def build_index_dir(
         n_clusters = max(math.ceil(math.sqrt(n_samples)), 1)
     if n_clusters is not None and n_clusters <= 0:
         raise ValueError("n_clusters must be a positive integer or None")
+    if num_io_threads is None:
+        num_io_threads = math.ceil(_num_avail_cpus() / 2)
+    if num_io_threads <= 0:
+        raise ValueError("num_io_threads must be a positive integer or None")
     config: dict[str, tp.Any] = {
         "method": method,
         "method_kwargs": method_kwargs.copy(),
@@ -701,34 +812,22 @@ def build_index_dir(
         )
         sorted_sizes = np.diff(coarse_offsets)[size_order]
         coarse_offsets = np.concatenate([[0], np.cumsum(sorted_sizes)]).astype(np.int64)
-    if compact_index:
-        _write_coarse_cluster_ordered_fps_as_gaps(
-            idx_dir, fps, coarse_idxs, coarse_offsets
-        )
+    if search_routing_method == "coarse-cluster-medoid":
+        coarse_central_kind = "medoid"
     else:
-        _write_coarse_cluster_ordered_fps(
-            fps, coarse_idxs, coarse_offsets, idx_dir / "global-cluster-fps-packed.npy"
-        )
-    if summaries_per_coarse_cluster is None:
-        coarse_central_kind = search_routing_method.removeprefix("coarse-cluster-")
-        coarse_cluster_centrals = np.vstack(
-            [
-                _calc_central(fps[coarse_idxs[start:end]], coarse_central_kind)
-                for start, end in itertools.pairwise(coarse_offsets)
-            ]
-        )
-        np.save(
-            idx_dir / "global-cluster-centrals-packed.npy",
-            coarse_cluster_centrals,
-        )
-    else:
-        _write_coarse_cluster_summaries(
-            idx_dir,
-            fps,
-            coarse_idxs,
-            coarse_offsets,
-            summaries_per_coarse_cluster,
-        )
+        coarse_central_kind = "centroid"
+    _write_coarse_cluster_files(
+        idx_dir,
+        fps,
+        coarse_idxs,
+        coarse_offsets,
+        compact_index,
+        coarse_central_kind,
+        summaries_per_coarse_cluster or 0,
+        _SUMMARY_SAMPLE_SIZE_FACTOR,
+        _SUMMARY_NUM_PASSES,
+        num_io_threads,
+    )
     np.save(idx_dir / "global-cluster-offsets.npy", coarse_offsets)
     np.save(idx_dir / "global-cluster-idxs.npy", coarse_idxs)
     with open(idx_dir / CONFIG_FILE_NAME, mode="wt", encoding="utf-8") as f:
