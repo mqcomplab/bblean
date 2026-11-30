@@ -30,6 +30,8 @@ from bblean.fingerprints import pack_fingerprints, unpack_fingerprints
 # Fingerprints are unpacked in chunks of this many rows for direct reassignment
 _PREDICT_BATCH_SIZE = 16384
 
+IDX_DIR_PREFIX = "build-idx-"
+CONFIG_FILE_NAME = "build-idx-config.json"
 _SEARCH_ROUTING_METHODS = ("coarse-cluster-medoid", "coarse-cluster-centroid")
 _SUMMARY_ROUTING_PREFIX = "coarse-summary-"
 _SUMMARY_SAMPLE_SIZE_FACTOR = 64
@@ -512,10 +514,11 @@ def build_index_dir(
     sort: bool = True,
     direct_reassignment: bool = False,
     split_large_clusters: bool = False,
-    search_routing_method: str = "coarse-cluster-medoid",
+    search_routing_method: str = "coarse-summary-64",
     compact_index: bool = True,
     method: str = "greedy-heuristic",
     random_state: int | None = 42,
+    extra_config: dict[str, tp.Any] | None = None,
     **method_kwargs: tp.Any,
 ) -> None:
     r""":meta private:
@@ -539,9 +542,11 @@ def build_index_dir(
     'coarse-cluster-centroid' compare the query with one representative per coarse
     cluster, 'coarse-summary-<num>' (e.g. 'coarse-summary-4') splits each coarse
     cluster into ``num`` summaries and scores the query against all of them (this
-    follows Miroslav Lzicar's summary routing). It is saved to
-    ``search-routing-method.json`` in ``idx_dir``. ``compact_index``: Encode index in
+    follows Miroslav Lzicar's summary routing). ``compact_index``: Encode index in
     a compact manner, around 4x smaller but 15-20% slower search.
+
+    All parameters that affect the index, together with ``extra_config``, are saved
+    to ``build-idx-config.json`` in ``idx_dir``.
     """
     idx_dir = Path(idx_dir)
     idx_dir.mkdir(parents=True, exist_ok=True)
@@ -575,6 +580,24 @@ def build_index_dir(
         n_clusters = max(math.ceil(math.sqrt(n_samples)), 1)
     if n_clusters is not None and n_clusters <= 0:
         raise ValueError("n_clusters must be a positive integer or None")
+    config: dict[str, tp.Any] = {
+        "method": method,
+        "method_kwargs": method_kwargs.copy(),
+        "random_state": random_state,
+        "n_clusters": n_clusters,
+        "split_large_clusters": split_large_clusters,
+        "direct_reassignment": direct_reassignment,
+        "sort": sort,
+        "compact_index": compact_index,
+        "search_routing_method": search_routing_method,
+    }
+    if summaries_per_coarse_cluster is not None:
+        config["summary_build_params"] = {
+            "sample_size_factor": _SUMMARY_SAMPLE_SIZE_FACTOR,
+            "num_passes": _SUMMARY_NUM_PASSES,
+        }
+    if extra_config is not None:
+        config.update(extra_config)
     # Smiles are written before the build, so a mismatch fails early
     if smiles_files:
         _write_smiles_bytes_and_offsets_in_chunks(idx_dir, smiles_files, n_samples)
@@ -708,14 +731,33 @@ def build_index_dir(
         )
     np.save(idx_dir / "global-cluster-offsets.npy", coarse_offsets)
     np.save(idx_dir / "global-cluster-idxs.npy", coarse_idxs)
-    routing_info: dict[str, tp.Any] = {"search_routing_method": search_routing_method}
-    if summaries_per_coarse_cluster is not None:
-        routing_info["summary_build_params"] = {
-            "sample_size_factor": _SUMMARY_SAMPLE_SIZE_FACTOR,
-            "num_passes": _SUMMARY_NUM_PASSES,
-        }
-    with open(idx_dir / "search-routing-method.json", mode="wt", encoding="utf-8") as f:
-        json.dump(routing_info, f)
+    with open(idx_dir / CONFIG_FILE_NAME, mode="wt", encoding="utf-8") as f:
+        json.dump(config, f, indent=4, sort_keys=True)
+
+
+def _resolve_idx_dir(path: Path, hash_prefix: str | None) -> Path:
+    r"""Index dir given either directly, or as the parent dir of build-idx-<hash> dirs
+
+    If ``path`` holds several index dirs, ``hash_prefix`` (the start of the hash)
+    selects one of them
+    """
+    name_prefix = IDX_DIR_PREFIX + (hash_prefix or "")
+    if (path / CONFIG_FILE_NAME).is_file():
+        if hash_prefix is not None and not path.name.startswith(name_prefix):
+            raise ValueError(f"Index dir {path} doesn't match hash '{hash_prefix}'")
+        return path
+    candidates = sorted(
+        d for d in path.glob(f"{name_prefix}*") if (d / CONFIG_FILE_NAME).is_file()
+    )
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise ValueError(f"No index dir matching '{name_prefix}*' found in {path}")
+    names = ", ".join(d.name for d in candidates)
+    raise ValueError(
+        f"Several index dirs found in {path} ({names}),"
+        " pass the start of the hash to select one"
+    )
 
 
 class IVFIndex:
@@ -723,7 +765,9 @@ class IVFIndex:
 
     Inverted File (IVF) index for efficient similarity search of chemical fingerprints.
 
-    Opens an index dir written by ``build_index_dir``. The fps (packed or in compact
+    Opens an index dir written by ``build_index_dir``. ``idx_dir`` may also be a
+    clusters dir holding ``build-idx-<hash>`` index dirs, if there are several of them
+    ``hash_prefix`` (the start of the hash) selects one. The fps (packed or in compact
     format), their original indices, the smiles and the summary bit frequencies are
     memory-mapped.
 
@@ -739,11 +783,13 @@ class IVFIndex:
     """
 
     def __init__(
-        self, idx_dir: Path, routing_kwargs: dict[str, tp.Any] | None = None
+        self,
+        idx_dir: Path,
+        routing_kwargs: dict[str, tp.Any] | None = None,
+        hash_prefix: str | None = None,
     ) -> None:
-        idx_dir = Path(idx_dir)
-        routing_path = idx_dir / "search-routing-method.json"
-        with open(routing_path, mode="rt", encoding="utf-8") as f:
+        idx_dir = _resolve_idx_dir(Path(idx_dir), hash_prefix)
+        with open(idx_dir / CONFIG_FILE_NAME, mode="rt", encoding="utf-8") as f:
             search_routing_method = json.load(f)["search_routing_method"]
         summaries_per_coarse_cluster = (
             _summaries_per_coarse_cluster_from_routing_method(search_routing_method)

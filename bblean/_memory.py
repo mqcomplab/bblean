@@ -192,10 +192,10 @@ def monitor_rss_process(
 
 def launch_monitor_rss_daemon(
     out_file: Path, interval_s: float, console: Console | None = None
-) -> None:
+) -> mp.Process:
     if console is not None:
         console.print("** Monitoring total RAM usage **\n")
-    mp.Process(
+    process = mp.Process(
         target=monitor_rss_process,
         kwargs=dict(
             file=out_file,
@@ -204,4 +204,6 @@ def launch_monitor_rss_daemon(
             parent_pid=os.getpid(),
         ),
         daemon=True,
-    ).start()
+    )
+    process.start()
+    return process

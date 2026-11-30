@@ -443,20 +443,22 @@ def run_multiround_bitbirch(
     max_fps: int | None = None,
     verbose: bool = False,
     cleanup: bool = True,
-) -> Timer:
+    timer: Timer | None = None,
+) -> None:
     r"""Perform (possibly parallel) multi-round BitBirch clustering
 
     .. warning::
 
         The functionality provided by this function is stable, but its API
         (the arguments it takes and its return values) may change in the future.
+
+    If ``timer`` is passed, its total timing must already be initialized, and the
+    rounds are timed with it. Otherwise nothing is timed.
     """
     if final_merge_criterion is None:
         final_merge_criterion = midsection_merge_criterion
     if mp_context is None:
         mp_context = mp.get_context("forkserver" if sys.platform == "linux" else None)
-    # Returns timing and for the different rounds
-    # TODO: Also return peak-rss
     console = get_console(silent=not verbose)
 
     if num_midsection_processes is None:
@@ -473,8 +475,6 @@ def run_multiround_bitbirch(
         out_dir=out_dir,
         n_features=n_features,
     )
-    timer = Timer()
-    timer.init_timing("total")
 
     # Get starting and ending idxs for each file, and collect them into tuples
     files_range_tuples = _get_files_range_tuples(input_files)  # correct
@@ -482,7 +482,8 @@ def run_multiround_bitbirch(
 
     # Initial round of clustering
     round_idx = 1
-    timer.init_timing(f"round-{round_idx}")
+    if timer is not None:
+        timer.init_timing(f"round-{round_idx}")
     console.print(f"(Initial) Round {round_idx}: Cluster initial batch of fingerprints")
 
     initial_fn = _InitialRound(
@@ -507,13 +508,15 @@ def run_multiround_bitbirch(
             ) as pool:
                 pool.map(initial_fn, files_range_tuples)
 
-    timer.end_timing(f"round-{round_idx}", console)
+    if timer is not None:
+        timer.end_timing(f"round-{round_idx}", console)
     console.print_peak_mem(out_dir)
 
     # Mid-section "Tree-Merging" rounds of clustering
     for _ in range(num_midsection_rounds):
         round_idx += 1
-        timer.init_timing(f"round-{round_idx}")
+        if timer is not None:
+            timer.init_timing(f"round-{round_idx}")
         console.print(f"(Midsection) Round {round_idx}: Re-clustering in chunks")
 
         file_pairs = _get_prev_round_buf_and_mol_idxs_files(out_dir, round_idx, console)
@@ -544,12 +547,14 @@ def run_multiround_bitbirch(
                 f.unlink()
             for f in out_dir.glob(f"round-{round_idx - 1}-*.pkl"):
                 f.unlink()
-        timer.end_timing(f"round-{round_idx}", console)
+        if timer is not None:
+            timer.end_timing(f"round-{round_idx}", console)
         console.print_peak_mem(out_dir)
 
     # Final "Tree-Merging" round of clustering
     round_idx += 1
-    timer.init_timing(f"round-{round_idx}")
+    if timer is not None:
+        timer.init_timing(f"round-{round_idx}")
     console.print(f"(Final) Round {round_idx}: Final round of clustering")
     file_pairs = _get_prev_round_buf_and_mol_idxs_files(out_dir, round_idx, console)
 
@@ -564,7 +569,8 @@ def run_multiround_bitbirch(
     with console.status("[italic]BitBirching...[/italic]", spinner="dots"):
         final_fn(("", file_pairs))
 
-    timer.end_timing(f"round-{round_idx}", console)
+    if timer is not None:
+        timer.end_timing(f"round-{round_idx}", console)
     console.print_peak_mem(out_dir)
     # Remove intermediate files
     if cleanup:
@@ -573,5 +579,3 @@ def run_multiround_bitbirch(
         for f in out_dir.glob(f"round-{round_idx - 1}*.pkl"):
             f.unlink()
     console.print()
-    timer.end_timing("total", console, indent=False)
-    return timer
