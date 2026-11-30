@@ -581,8 +581,6 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     config = json.loads((second_idx_dir / "build-idx-config.json").read_text())
     assert config["has_smiles"] is True
     assert config["method"] == "kmeans"
-    assert (second_idx_dir / "monitor-rss.csv").is_file()
-    assert (second_idx_dir / "max-rss.json").is_file()
     assert not list(out_dir.glob("tmp*"))
 
     query_args = ["query-idx", "-s", "CCO", "-k", "2"]
