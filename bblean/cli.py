@@ -2246,6 +2246,38 @@ def _split_fps(
     )
 
 
+@app.command("ls-idx", hidden=True)
+def _ls_idx(
+    out_dir: Annotated[
+        Path,
+        Argument(help="Output dir with build-idx-<hash> index dirs"),
+    ],
+) -> None:
+    r"""List the index dirs in an output dir, together with their build configs"""
+    import json
+
+    from rich.markup import escape
+
+    from bblean._console import get_console
+    from bblean.ivf import IDX_DIR_PREFIX, CONFIG_FILE_NAME
+
+    console = get_console()
+    idx_dirs = sorted(
+        d
+        for d in out_dir.glob(f"{IDX_DIR_PREFIX}*")
+        if (d / CONFIG_FILE_NAME).is_file()
+    )
+    if not idx_dirs:
+        console.print(f"No index dirs found in {escape(str(out_dir))}")
+        return
+    for idx_dir in idx_dirs:
+        with open(idx_dir / CONFIG_FILE_NAME, mode="rt", encoding="utf-8") as f:
+            config = json.load(f)
+        console.print(f"[bold]{idx_dir.name}[/bold]")
+        for key, value in config.items():
+            console.print(f"    [cyan]{key}[/cyan]: {escape(str(value))}")
+
+
 @app.command("query-idx", hidden=True)
 def _query_idx(
     idx_path: Annotated[

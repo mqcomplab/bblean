@@ -600,6 +600,14 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "SearchResult" in result.output
 
+    result = runner.invoke(app, ["ls-idx", str(out_dir)])
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert first_idx_dir.name in lines
+    assert second_idx_dir.name in lines
+    assert "    method: kmeans" in lines
+    assert "    has_smiles: True" in lines
+
 
 def test_run_build_idx_is_timed(tmp_path: Path) -> None:
     import json
