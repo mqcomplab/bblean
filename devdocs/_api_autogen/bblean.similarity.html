@@ -39,7 +39,7 @@
   <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
 <link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
 
-    <script src="../_static/documentation_options.js?v=f31b462c"></script>
+    <script src="../_static/documentation_options.js?v=56e12df5"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../_static/design-tabs.js?v=fcb327ea"></script>
@@ -526,11 +526,14 @@ not a multiple of 8</p></li>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="bblean.similarity.jt_sim_packed">
-<span class="sig-prename descclassname"><span class="pre">bblean.similarity.</span></span><span class="sig-name descname"><span class="pre">jt_sim_packed</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/bblean/similarity.html#jt_sim_packed"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#bblean.similarity.jt_sim_packed" title="Link to this definition">#</a></dt>
+<span class="sig-prename descclassname"><span class="pre">bblean.similarity.</span></span><span class="sig-name descname"><span class="pre">jt_sim_packed</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">num_threads</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/bblean/similarity.html#jt_sim_packed"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#bblean.similarity.jt_sim_packed" title="Link to this definition">#</a></dt>
 <dd><p>Tanimoto similarity between packed fingerprints</p>
 <p>Either both inputs are vectors of shape (F,) (Numpy scalar is returned), or
 one is an vector (F,) and the other an array of shape (N, F) (Numpy array of
-shape (N,) is returned).</p>
+shape (N,) is returned), or both are arrays of shapes (N, F) and (M, F) (Numpy
+array of shape (N, M) is returned, with the similarities of all rows of x to all
+rows of y). <code class="docutils literal notranslate"><span class="pre">num_threads</span></code> is only used in the last case, and only by the C++
+implementation.</p>
 <dl class="field-list simple">
 </dl>
 </dd></dl>
