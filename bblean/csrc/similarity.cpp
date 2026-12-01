@@ -288,7 +288,10 @@ py::array_t<double> _jt_sim_arr_vec_packed(
     return out;
 }
 
-// Rows of x processed together by _jt_sim_arr_arr_packed
+// Rows of x processed together by _jt_sim_arr_arr_packed. File scope as a
+// workaround for an MSVC bug: a constexpr local of the function, used as a
+// template argument inside its [&] lambda, is not accepted as a constant
+// expression (GCC and Clang accept it, as the standard requires)
 constexpr size_t kSimRowsPerBlock = 8;
 
 // Similarities of kRows rows of a to all n_b rows of b, into kRows rows of out
