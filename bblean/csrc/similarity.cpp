@@ -288,6 +288,9 @@ py::array_t<double> _jt_sim_arr_vec_packed(
     return out;
 }
 
+// Rows of x processed together by _jt_sim_arr_arr_packed
+constexpr size_t kSimRowsPerBlock = 8;
+
 // Similarities of kRows rows of a to all n_b rows of b, into kRows rows of out
 // (each of n_b values). Each row of b is loaded once for all the kRows rows of
 // a, which stay in the L1 cache
@@ -324,12 +327,11 @@ void jt_sims_rows_to_rows(const uint8_t* a_rows, const uint32_t* pops_a,
 }
 
 // Tanimoto similarities between all rows of x (N, F) and all rows of y (M, F),
-// with shape (N, M). The rows of x are processed in blocks of kRows, split
-// among num_threads threads
+// with shape (N, M). The rows of x are processed in blocks of
+// kSimRowsPerBlock, split among num_threads threads
 py::array_t<double> _jt_sim_arr_arr_packed(const CArrayForcecast<uint8_t>& x,
                                            const CArrayForcecast<uint8_t>& y,
                                            size_t num_threads) {
-    constexpr size_t kRows = 8;
     if (x.ndim() != 2 || y.ndim() != 2) {
         throw std::runtime_error("x and y must be 2D");
     }
@@ -351,12 +353,13 @@ py::array_t<double> _jt_sim_arr_arr_packed(const CArrayForcecast<uint8_t>& x,
         std::vector<uint32_t> pops_b(b.n);
         bblean::popcounts(a.data, a.n, a.n_bytes, pops_a.data());
         bblean::popcounts(b.data, b.n, b.n_bytes, pops_b.data());
-        const size_t num_blocks = (a.n + kRows - 1) / kRows;
+        const size_t num_blocks =
+            (a.n + kSimRowsPerBlock - 1) / kSimRowsPerBlock;
         auto process_blocks = [&](size_t start, size_t end) {
             for (size_t block = start; block < end; ++block) {
-                size_t i = block * kRows;
-                if (i + kRows <= a.n) {
-                    jt_sims_rows_to_rows<kRows>(
+                size_t i = block * kSimRowsPerBlock;
+                if (i + kSimRowsPerBlock <= a.n) {
+                    jt_sims_rows_to_rows<kSimRowsPerBlock>(
                         a.data + i * a.n_bytes, pops_a.data() + i, b.data,
                         pops_b.data(), b.n, a.n_bytes, out_data + i * b.n);
                     continue;
