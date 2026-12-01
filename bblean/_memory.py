@@ -149,25 +149,79 @@ def get_peak_memory_gib(out_dir: Path) -> float | None:
     return peak_mem_gib
 
 
+MemMetric = tp.Literal["rss", "rss-anon+swap", "rss-anon+swap+shmem"]
+
+
+def resolve_mem_metric(metric: str | None) -> MemMetric:
+    if metric is None:
+        return "rss-anon+swap" if sys.platform == "linux" else "rss"
+    if metric not in tp.get_args(MemMetric):
+        raise ValueError(
+            f"Unknown memory metric {metric}, must be one of {tp.get_args(MemMetric)}"
+        )
+    if metric != "rss" and sys.platform != "linux":
+        raise ValueError(f"Memory metric {metric} is only supported on linux")
+    return tp.cast(MemMetric, metric)
+
+
+def _read_proc_kib(path: str, fields: tuple[str, ...]) -> dict[str, int]:
+    values = {}
+    with open(path, mode="r", encoding="utf-8") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            if key in fields:
+                values[key] = int(value.split()[0])
+    return values
+
+
+def _swapped_shmem_kib(pid: int, status_kib: dict[str, int]) -> int:
+    meminfo_kib = _read_proc_kib("/proc/meminfo", ("SwapTotal", "SwapFree"))
+    if meminfo_kib["SwapTotal"] == meminfo_kib["SwapFree"]:
+        return 0
+    # VmSwap excludes swapped shmem, smaps_rollup Swap includes it. smaps_rollup is
+    # slow for large mappings (~7 ms/GiB resident), so only read it if swap is in use
+    rollup_kib = _read_proc_kib(f"/proc/{pid}/smaps_rollup", ("Swap",))
+    return max(rollup_kib.get("Swap", 0) - status_kib.get("VmSwap", 0), 0)
+
+
+def _process_mem_bytes(pid: int, metric: MemMetric, is_main: bool) -> int:
+    if metric == "rss":
+        return psutil.Process(pid).memory_info().rss
+    # Zombie processes have no Rss* fields in /proc/<pid>/status
+    kib = _read_proc_kib(f"/proc/{pid}/status", ("RssAnon", "VmSwap", "RssShmem"))
+    total_kib = kib.get("RssAnon", 0) + kib.get("VmSwap", 0)
+    # Workers don't share memory among themselves, only count shmem once, in main
+    if metric == "rss-anon+swap+shmem" and is_main:
+        total_kib += kib.get("RssShmem", 0) + _swapped_shmem_kib(pid, kib)
+    return total_kib * 1024
+
+
+def _total_mem_bytes(
+    main_ps: psutil.Process, monitor_pid: int, metric: MemMetric
+) -> int:
+    total = _process_mem_bytes(main_ps.pid, metric, is_main=True)
+    for proc in main_ps.children(recursive=True):
+        if proc.pid == monitor_pid:
+            continue
+        try:
+            total += _process_mem_bytes(proc.pid, metric, is_main=False)
+        except (psutil.NoSuchProcess, FileNotFoundError, ProcessLookupError):
+            # Prevent race condition since process may have finished before it can
+            # be polled
+            continue
+    return total
+
+
 def monitor_rss_process(
-    file: Path | str, interval_s: float, start_time: float, parent_pid: int
+    file: Path | str,
+    interval_s: float,
+    start_time: float,
+    parent_pid: int,
+    metric: MemMetric,
 ) -> None:
     file = Path(file)
     this_pid = os.getpid()
     ps = psutil.Process(parent_pid)
-
-    def total_rss() -> float:
-        total_rss = ps.memory_info().rss
-        for proc in ps.children(recursive=True):
-            if proc.pid == this_pid:
-                continue
-            try:
-                total_rss += proc.memory_info().rss
-            except psutil.NoSuchProcess:
-                # Prevent race condition since process may have finished before it can
-                # be polled
-                continue
-        return total_rss
 
     with open(file, mode="w", encoding="utf-8") as f:
         f.write("rss_gib,time_s\n")
@@ -176,7 +230,7 @@ def monitor_rss_process(
 
     max_rss_gib = 0.0
     while True:
-        total_rss_gib = total_rss() * _BYTES_TO_GIB
+        total_rss_gib = _total_mem_bytes(ps, this_pid, metric) * _BYTES_TO_GIB
         with open(file, mode="a", encoding="utf-8") as f:
             f.write(f"{total_rss_gib},{time.perf_counter() - start_time}\n")
             f.flush()
@@ -191,10 +245,14 @@ def monitor_rss_process(
 
 
 def launch_monitor_rss_daemon(
-    out_file: Path, interval_s: float, console: Console | None = None
+    out_file: Path,
+    interval_s: float,
+    console: Console | None = None,
+    metric: str | None = None,
 ) -> mp.Process:
+    resolved_metric = resolve_mem_metric(metric)
     if console is not None:
-        console.print("** Monitoring total RAM usage **\n")
+        console.print(f"** Monitoring total RAM usage ({resolved_metric}) **\n")
     process = mp.Process(
         target=monitor_rss_process,
         kwargs=dict(
@@ -202,6 +260,7 @@ def launch_monitor_rss_daemon(
             interval_s=interval_s,
             start_time=time.perf_counter(),
             parent_pid=os.getpid(),
+            metric=resolved_metric,
         ),
         daemon=True,
     )
