@@ -65,6 +65,8 @@ if build_extensions:
 
     if _env_var_is_on("BITBIRCH_DEBUG_EXT"):
         extra_compile_args.append("-fopt-info-vec-all")  # print loop vectorization info
+    # Some functions use std::thread workers
+    thread_args = [] if WIN else ["-pthread"]
     _setup_kwargs["ext_modules"] = [
         Pybind11Extension(
             ".".join((name, "_cpp_similarity")),
@@ -72,7 +74,8 @@ if build_extensions:
             include_dirs=[pybind11.get_include()],
             language="c++",
             cxx_std=17,
-            extra_compile_args=extra_compile_args,
+            extra_compile_args=extra_compile_args + thread_args,
+            extra_link_args=thread_args,
         ),
         Pybind11Extension(
             ".".join((name, "_cpp_bitbirch")),
@@ -90,9 +93,8 @@ if build_extensions:
             include_dirs=[pybind11.get_include()],
             language="c++",
             cxx_std=17,
-            # Index files are written with std::thread workers
-            extra_compile_args=extra_compile_args + ([] if WIN else ["-pthread"]),
-            extra_link_args=[] if WIN else ["-pthread"],
+            extra_compile_args=extra_compile_args + thread_args,
+            extra_link_args=thread_args,
         ),
     ]
 

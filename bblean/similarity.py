@@ -47,6 +47,7 @@ if _env_var_is_on("BITBIRCH_NO_EXTENSIONS"):
         jt_isim_packed,
         jt_compl_isim,
         _jt_sim_arr_vec_packed,
+        _jt_sim_arr_arr_packed,
         jt_most_dissimilar_packed,
     )
 else:
@@ -57,6 +58,7 @@ else:
             jt_isim_packed_u8,
             jt_compl_isim,  # TODO: Does it need wrappers for non-uint8?
             _jt_sim_arr_vec_packed,
+            _jt_sim_arr_arr_packed,
             jt_most_dissimilar_packed,
             # Needed for wrappers
             unpack_fingerprints as _unpack_fingerprints,
@@ -94,6 +96,7 @@ else:
             jt_isim_packed,
             jt_compl_isim,
             _jt_sim_arr_vec_packed,
+            _jt_sim_arr_arr_packed,
             jt_most_dissimilar_packed,
         )
 
@@ -260,22 +263,26 @@ def jt_isim_diameter_from_sum(ls: NDArray[np.integer], n: int) -> float:
 def jt_sim_packed(
     x: NDArray[np.uint8],
     y: NDArray[np.uint8],
+    num_threads: int = 1,
 ) -> NDArray[np.float64]:
     r"""Tanimoto similarity between packed fingerprints
 
     Either both inputs are vectors of shape (F,) (Numpy scalar is returned), or
     one is an vector (F,) and the other an array of shape (N, F) (Numpy array of
-    shape (N,) is returned).
+    shape (N,) is returned), or both are arrays of shapes (N, F) and (M, F) (Numpy
+    array of shape (N, M) is returned, with the similarities of all rows of x to all
+    rows of y). ``num_threads`` is only used in the last case, and only by the C++
+    implementation.
     """
+    if x.ndim == 2 and y.ndim == 2:
+        return _jt_sim_arr_arr_packed(x, y, num_threads)
     if x.ndim == 1 and y.ndim == 1:
         return _jt_sim_arr_vec_packed(x.reshape(1, -1), y)[0]
     if x.ndim == 2:
         return _jt_sim_arr_vec_packed(x, y)
     if y.ndim == 2:
         return _jt_sim_arr_vec_packed(y, x)
-    raise ValueError(
-        "Expected either two 1D vectors, or one 1D vector and one 2D array"
-    )
+    raise ValueError("Expected 1D vectors or 2D arrays as inputs")
 
 
 def jt_sim_matrix_packed(arr: NDArray[np.uint8]) -> NDArray[np.float64]:

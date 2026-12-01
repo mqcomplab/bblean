@@ -170,6 +170,22 @@ def test_jt_sim_packed() -> None:
     out = gensim.jt_sim_packed(fps[0], first)
     assert out == expect[0]
 
+    # Both 2D, each row is the similarity of a row of x to all rows of y
+    out = gensim.jt_sim_packed(fps[:1], fps)
+    assert out.shape == (1, 10)
+    assert np.isclose(out[0], expect).all()
+
+
+def test_jt_sim_arr_arr_packed_matches_arr_vec() -> None:
+    fps = make_fake_fingerprints(50, seed=17408390758220920002)
+    out = pysim._jt_sim_arr_arr_packed(fps[:13], fps)
+    assert out.shape == (13, 50)
+    for i in range(13):
+        assert np.array_equal(out[i], pysim._jt_sim_arr_vec_packed(fps, fps[i]))
+    assert pysim._jt_sim_arr_arr_packed(fps[:0], fps).shape == (0, 50)
+    with pytest.raises(ValueError):
+        pysim._jt_sim_arr_arr_packed(fps[:3], fps[:, :-1])
+
 
 def test_jt_isim_from_sum() -> None:
     fps = make_fake_fingerprints(100, seed=17408390758220920002, pack=False)
@@ -322,6 +338,13 @@ def test_cpp_kernels_match_python(n_bytes: int, layout: str) -> None:
     assert np.array_equal(
         csim._jt_sim_arr_vec_packed(fps, vec), pysim._jt_sim_arr_vec_packed(ref, vec)
     )
+    # Rows of x not multiple of the C++ block size, and more threads than blocks
+    for num_threads in (1, 3, 64):
+        assert np.array_equal(
+            csim._jt_sim_arr_arr_packed(fps[:29], fps, num_threads),
+            pysim._jt_sim_arr_arr_packed(ref[:29], ref),
+        )
+    assert csim._jt_sim_arr_arr_packed(fps[:0], fps, 4).shape == (0, len(fps))
     for n_features in (None, n_bytes * 8):
         expect = pysim.jt_most_dissimilar_packed(ref[:300], n_features)
         out = csim.jt_most_dissimilar_packed(fps[:300], n_features)

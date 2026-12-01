@@ -111,6 +111,29 @@ def test_cpp_write_coarse_cluster_files_match_python(
             np.testing.assert_array_equal(actual, expect, strict=True)
 
 
+def test_greedy_heuristic_similarity_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bblean.greedy_heuristic_clustering as ghc
+    from bblean.fingerprints import make_fake_fingerprints
+
+    rng = np.random.default_rng(0)
+    num_fps = 3000
+    fps = make_fake_fingerprints(num_fps, seed=12345, pack=True)
+    member_idxs = rng.permutation(num_fps).astype(np.int64)
+    cuts = np.unique(rng.integers(1, num_fps, size=400))
+    member_offsets = np.concatenate([[0], cuts, [num_fps]]).astype(np.int64)
+    centrals = fps[member_idxs[member_offsets[:-1]]]
+    expect = ghc.compact_greedy_heuristic_clustering(
+        member_idxs, member_offsets, centrals, 20
+    )
+    # Chunks of 7 fine clusters, and several threads
+    monkeypatch.setattr(ghc, "_SIMS_CHUNK_BYTES", 7 * 8 * 20)
+    actual = ghc.compact_greedy_heuristic_clustering(
+        member_idxs, member_offsets, centrals, 20, num_threads=3
+    )
+    np.testing.assert_array_equal(actual[0], expect[0])
+    np.testing.assert_array_equal(actual[1], expect[1])
+
+
 def test_compact_query_candidates_and_sims_match_packed() -> None:
     from bblean.ivf import (
         _encode_fps_as_gaps,

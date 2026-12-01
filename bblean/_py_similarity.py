@@ -156,6 +156,29 @@ def _jt_sim_arr_vec_packed(
     return _jt_sim_packed_precalc_cardinalities(x, y, _popcount(x))
 
 
+def _jt_sim_arr_arr_packed(
+    x: NDArray[np.uint8],
+    y: NDArray[np.uint8],
+    num_threads: int = 1,
+) -> NDArray[np.float64]:
+    r"""Tanimoto similarities between all rows of x (N, F) and all rows of y (M, F)
+
+    Returns an array of shape (N, M). ``num_threads`` is only used by the C++
+    implementation, here the rows of x are processed serially.
+    """
+    if x.ndim != 2 or y.ndim != 2:
+        raise ValueError("Expected two 2D arrays as inputs")
+    if x.shape[1] != y.shape[1]:
+        raise ValueError("Shapes should be (N, F) for x and (M, F) for y")
+    if num_threads <= 0:
+        raise ValueError("num_threads must be > 0")
+    out = np.empty((len(x), len(y)), dtype=np.float64)
+    cardinalities = _popcount(y)
+    for i, row in enumerate(x):
+        out[i] = _jt_sim_packed_precalc_cardinalities(y, row, cardinalities)
+    return out
+
+
 def _jt_sim_packed_precalc_cardinalities(
     x: NDArray[np.uint8],
     y: NDArray[np.uint8],

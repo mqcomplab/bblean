@@ -622,6 +622,7 @@ def build_index_dir(
     random_state: int | None = 42,
     extra_config: dict[str, tp.Any] | None = None,
     num_io_threads: int | None = None,
+    num_threads: int | None = None,
     **method_kwargs: tp.Any,
 ) -> None:
     r""":meta private:
@@ -649,8 +650,10 @@ def build_index_dir(
     a compact manner, around 4x smaller but 15-20% slower search. ``num_io_threads``
     is the number of coarse clusters whose fps are read (and processed) at the same
     time, concurrent reads of scattered rows of memory-mapped ``fps`` are much faster
-    than serial ones. By default half of the available cpus. Only used if the C++
-    extensions are available, and it does not affect the index.
+    than serial ones. ``num_threads`` is the number of threads used to calculate the
+    similarities of the fine clusters to the seeds in the 'greedy-heuristic' method.
+    Both default to half of the available cpus, are only used if the C++ extensions
+    are available, and do not affect the index.
 
     All parameters that affect the index, together with ``extra_config``, are saved
     to ``build-idx-config.json`` in ``idx_dir``.
@@ -691,6 +694,10 @@ def build_index_dir(
         num_io_threads = math.ceil(_num_avail_cpus() / 2)
     if num_io_threads <= 0:
         raise ValueError("num_io_threads must be a positive integer or None")
+    if num_threads is None:
+        num_threads = math.ceil(_num_avail_cpus() / 2)
+    if num_threads <= 0:
+        raise ValueError("num_threads must be a positive integer or None")
     config: dict[str, tp.Any] = {
         "method": method,
         "method_kwargs": method_kwargs.copy(),
@@ -732,7 +739,11 @@ def build_index_dir(
                 "direct_reassignment is not supported by 'greedy-heuristic'"
             )
         coarse_idxs, coarse_offsets = compact_greedy_heuristic_clustering(
-            member_idxs, member_offsets, fine_cluster_centrals, n_clusters
+            member_idxs,
+            member_offsets,
+            fine_cluster_centrals,
+            n_clusters,
+            num_threads=num_threads,
         )
     else:
         unpacked_fine_cluster_centrals = unpack_fingerprints(
