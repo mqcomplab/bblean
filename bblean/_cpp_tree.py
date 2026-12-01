@@ -106,6 +106,44 @@ class _CppTree:
             if mmanager.can_release and mmanager.should_release_curr_page(end):
                 mmanager.release_curr_page_and_update_addr()
 
+    def fit_batched(
+        self,
+        X: _Input,
+        n_features: int,
+        input_is_packed: bool,
+        reinsert_indices: tp.Iterable[int] | None,
+        params: _FitParams,
+        batch_size: int,
+        num_threads: int,
+    ) -> None:
+        merge = _cpp_merge_params(params.merge_accept_fn, params.threshold)
+        if merge is None or merge[0] != "diameter":
+            raise ValueError(
+                "Batched fits only support the 'diameter' merge criterion,"
+                f" got {params.merge_accept_fn!r}"
+            )
+        if not _cpp_tree_supports_input(X, input_is_packed):
+            raise ValueError(
+                "Batched fits require packed uint8 or unpacked integer fingerprints"
+            )
+        num = len(X)
+        ids = None
+        if reinsert_indices is not None:
+            ids = np.fromiter(
+                itertools.islice(reinsert_indices, num), dtype=np.int64, count=-1
+            )
+            num = len(ids)
+        self._tree.fit_batched(
+            _cpp_packed_rows(X, 0, num, input_is_packed, n_features),
+            ids,
+            self.num_fitted_fps,
+            params.threshold,
+            params.branching_factor,
+            batch_size,
+            num_threads,
+        )
+        self.num_fitted_fps += num
+
     def fit_buffers(
         self,
         X: _Input,
@@ -186,9 +224,13 @@ class _CppTree:
         return self._tree.get_assignments(self.num_fitted_fps, sort)
 
 
+def _cpp_tree_is_available() -> bool:
+    return _cpp_bitbirch is not None
+
+
 def _cpp_tree_supports(params: _FitParams, n_features: int) -> bool:
     return (
-        _cpp_bitbirch is not None
+        _cpp_tree_is_available()
         and n_features % 8 == 0
         and _cpp_merge_params(params.merge_accept_fn, params.threshold) is not None
     )

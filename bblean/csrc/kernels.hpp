@@ -65,6 +65,11 @@
 
 namespace bblean {
 
+// A row of 64 bit words as the bytes the kernels read
+inline const uint8_t* bytes(const uint64_t* p) {
+    return reinterpret_cast<const uint8_t*>(p);
+}
+
 // The 8 bytes at p as a 64 bit word. p does not need to be aligned: x86-64 and
 // aarch64 load unaligned words in hardware, and memcpy is the defined way to
 // ask for that in C++ (it compiles to a single load).
@@ -273,8 +278,7 @@ inline DissimilarPair most_dissimilar(const uint8_t* rows,
             centroid[p >> 6] |= uint64_t{1} << (p & 63);
         }
     }
-    const auto* centroid_row = reinterpret_cast<const uint8_t*>(centroid.data());
-    jt_sims(rows, pops, n, n_bytes, centroid_row, sims1);
+    jt_sims(rows, pops, n, n_bytes, bytes(centroid.data()), sims1);
     const size_t fp1 = first_min_idx(sims1, n);
     jt_sims(rows, pops, n, n_bytes, rows + fp1 * n_bytes, sims1);
     const size_t fp2 = first_min_idx(sims1, n);

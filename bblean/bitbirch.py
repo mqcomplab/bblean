@@ -65,6 +65,7 @@ from numpy.typing import NDArray, DTypeLike
 from bblean._memory import _mmap_file_and_madvise_sequential, _ArrayMemPagesManager
 from bblean._cpp_tree import (
     _CppTree,
+    _cpp_tree_is_available,
     _cpp_tree_supports_input,
     _cpp_tree_supports,
 )
@@ -74,7 +75,7 @@ from bblean.merges import (
     _BUILTIN_MERGES,
     DiscardSubcluster,
 )
-from bblean.utils import min_safe_uint, _env_var_is_on
+from bblean.utils import min_safe_uint, _env_var_is_on, _num_avail_cpus
 from bblean.fingerprints import (
     pack_fingerprints,
     _get_fingerprints_from_file_seq,
@@ -824,6 +825,19 @@ class BitBirch:
     tolerance: float
         Penalty value for similarity threshold of the 'tolerance' merge criteria.
 
+    batch_size: int | None = None
+        If set, ``fit`` uses the multithreaded batched algorithm instead of inserting
+        fingerprints one by one: fingerprints are fitted in batches of
+        ``batch_size``, each batch in rounds against a snapshot of the tree. The
+        clusters differ from those of serial fits, and do not depend on
+        ``num_threads``. Batched fits require the C++ extensions, the 'diameter'
+        merge criterion, ``branching_factor >= 3`` and an unfitted tree, and don't
+        support weights. The fitted tree works like a serially fitted one, and
+        further fits insert serially after setting ``batch_size = None``.
+
+    num_threads: int | None = None
+        Number of threads of batched fits (default: all available CPUs).
+
     Notes
     -----
 
@@ -848,7 +862,15 @@ class BitBirch:
         branching_factor: int = 50,
         merge_criterion: str | MergeAcceptFunction | None = None,
         tolerance: float | None = None,
+        batch_size: int | None = None,
+        num_threads: int | None = None,
     ):
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer or None")
+        if num_threads is not None and num_threads <= 0:
+            raise ValueError("num_threads must be a positive integer or None")
+        self.batch_size = batch_size
+        self.num_threads = num_threads
         # Criterion for merges
         self.threshold = threshold
         self.branching_factor = branching_factor
@@ -1009,6 +1031,16 @@ class BitBirch:
         if self._only_has_leaves:
             raise ValueError("Internal nodes were released, call reset() before fit()")
         params = self._fit_params()
+        if self.batch_size is not None:
+            return self._fit_batched(
+                X,
+                n_features,
+                input_is_packed,
+                reinsert_indices,
+                weights,
+                params,
+                self.batch_size,
+            )
         if self._tree is None:
             self._tree = _new_tree(
                 n_features,
@@ -1024,6 +1056,41 @@ class BitBirch:
             mmanager,
             params,
         )
+        return self
+
+    def _fit_batched(
+        self,
+        X: _Input,
+        n_features: int,
+        input_is_packed: bool,
+        reinsert_indices: tp.Iterable[int] | None,
+        weights: tp.Iterable[int] | None,
+        params: _FitParams,
+        batch_size: int,
+    ) -> tpx.Self:
+        if self._tree is not None:
+            raise ValueError(
+                "Batched fits require an unfitted tree: call reset() first, or set"
+                " batch_size = None to insert into the fitted tree serially"
+            )
+        if not _cpp_tree_is_available():
+            raise ValueError(
+                "Batched fits require the C++ extensions of bblean, and"
+                " BITBIRCH_NO_CPP_TREE must not be set"
+            )
+        if weights is not None:
+            raise ValueError("Batched fits do not support weights")
+        tree = _CppTree(n_features)
+        tree.fit_batched(
+            X,
+            n_features,
+            input_is_packed,
+            reinsert_indices,
+            params,
+            batch_size,
+            _num_avail_cpus() if self.num_threads is None else self.num_threads,
+        )
+        self._tree = tree
         return self
 
     def _fit_buffers(
@@ -1511,6 +1578,10 @@ class BitBirch:
         ]
         if self.tolerance is not None:
             parts.append(f"tolerance={self.tolerance}")
+        if self.batch_size is not None:
+            parts.append(f"batch_size={self.batch_size}")
+        if self.num_threads is not None:
+            parts.append(f"num_threads={self.num_threads}")
         return f"{self.__class__.__name__}({', '.join(parts)})"
 
     def save(self, path: Path | str) -> None:
