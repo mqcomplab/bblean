@@ -22,18 +22,10 @@ from rich.console import Console
 _BYTES_TO_GIB = 1 / 1024**3
 
 
+# Codes are the same on Linux and macOS
 class Madv(Enum):
-    WILLNEED = 3
     SEQUENTIAL = 2
-    # PAGEOUT and DONTNEED reduce memory usage around 40%
-    # TODO: Check exactly what DONTNEED does. I believe PAGEOUT *swaps out*
-    # so DONTNEED may be preferred since it may have less perf. penalty
     DONTNEED = 4
-    PAGEOUT = 21
-    FREE = 8  # *ONLY* works on anonymous pages (not file-backed like numpy arrays)
-    # Cold does *not* immediatly release memory, it is just a soft hint that
-    # those pages won't be needed soon
-    COLD = 20
 
 
 # Get handle to the system's libc
@@ -53,9 +45,8 @@ def _get_libc() -> tp.Any:
     return libc
 
 
-# This reduces memory usage around 40%, since the kernel can release
-# pages once the array has been iterated over. The issue is, after this has been done,
-# the array is out of the RAM, so refinement is not possible.
+# Reduce measured RSS by 40%. Released pages are no longer mapped in the process,
+# so refinement, which re-reads the array, has to fault them back in
 def _madvise_dontneed(page_start: int, size: int) -> None:
     _madvise(page_start, size, Madv.DONTNEED)
 
