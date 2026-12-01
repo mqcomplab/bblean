@@ -598,6 +598,68 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "SearchResult" in result.output
 
+    # Several queries, from the command line and from a file, printed in order
+    smiles_file = tmp_path / "queries.smi"
+    smiles_file.write_text("c1ccccc1\nC[C@@H](O)CC\n")
+    result = runner.invoke(
+        app,
+        [
+            "query-idx",
+            str(first_idx_dir),
+            "-s",
+            "CCO",
+            "-s",
+            "CCN",
+            "--smiles-path",
+            str(smiles_file),
+            "-k",
+            "2",
+        ],
+    )
+    assert result.exit_code == 0
+    blocks = result.output.strip().split("\n\n")
+    assert [b.splitlines()[0] for b in blocks] == [
+        "CCO",
+        "CCN",
+        "c1ccccc1",
+        "C[C@@H](O)CC",
+    ]
+    assert all(len(b.splitlines()) == 3 for b in blocks)
+    assert all("SearchResult" in line for b in blocks for line in b.splitlines()[1:])
+
+    result = runner.invoke(app, ["query-idx", str(first_idx_dir)])
+    assert result.exit_code != 0
+    assert "At least one query" in str(result.exception)
+
+    # Results written as a map of each query to its results, smiles if available
+    query_out_dir = tmp_path / "query-results"
+    result = runner.invoke(
+        app,
+        [
+            "query-idx",
+            str(second_idx_dir),
+            "-s",
+            "CCO",
+            "--smiles-path",
+            str(smiles_file),
+            "-k",
+            "2",
+            "-o",
+            str(query_out_dir),
+        ],
+    )
+    assert result.exit_code == 0
+    results_json = json.loads((query_out_dir / "query-idx-results.json").read_text())
+    assert list(results_json) == ["CCO", "c1ccccc1", "C[C@@H](O)CC"]
+    for query_results in results_json.values():
+        # The probed coarse cluster may hold fewer than k fps
+        assert 1 <= len(query_results) <= 2
+        for r in query_results:
+            assert set(r) == {"index", "similarity", "smi"}
+            assert isinstance(r["index"], int)
+            assert isinstance(r["similarity"], float)
+            assert isinstance(r["smi"], str)
+
     result = runner.invoke(app, ["ls-idx", str(out_dir)])
     assert result.exit_code == 0
     lines = result.output.splitlines()
