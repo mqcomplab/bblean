@@ -30,6 +30,8 @@ env:
   CIBW_ENVIRONMENT: "SETUPTOOLS_SCM_PRETEND_VERSION=${{ github.event.inputs.version }} BITBIRCH_BUILD_NATIVE=0"
   # Build wheels that support both aarch64 and x86_64 on macOS
   CIBW_ARCHS_MACOS: "universal2"
+  # std::filesystem, used by the IVF extension, requires macOS >= 10.15
+  MACOSX_DEPLOYMENT_TARGET: "10.15"
   CIBW_BUILD_VERBOSITY: 3
   PIP_ONLY_BINARY: "llvmlite,numba"
 jobs:

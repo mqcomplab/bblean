@@ -11,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "kernels.hpp"
@@ -287,6 +288,110 @@ py::array_t<double> _jt_sim_arr_vec_packed(
     return out;
 }
 
+// Rows of x processed together by _jt_sim_arr_arr_packed. File scope as a
+// workaround for an MSVC bug: a constexpr local of the function, used as a
+// template argument inside its [&] lambda, is not accepted as a constant
+// expression (GCC and Clang accept it, as the standard requires)
+constexpr size_t kSimRowsPerBlock = 8;
+
+// Similarities of kRows rows of a to all n_b rows of b, into kRows rows of out
+// (each of n_b values). Each row of b is loaded once for all the kRows rows of
+// a, which stay in the L1 cache
+template <size_t kRows>
+void jt_sims_rows_to_rows(const uint8_t* a_rows, const uint32_t* pops_a,
+                          const uint8_t* b, const uint32_t* pops_b, size_t n_b,
+                          size_t n_bytes, double* out) {
+    const size_t n_words = n_bytes / 8;
+    const size_t n_tail = n_bytes % 8;
+    for (size_t j = 0; j < n_b; ++j) {
+        const uint8_t* b_row = b + j * n_bytes;
+        uint32_t intersections[kRows] = {};
+        for (size_t k = 0; k < n_words; ++k) {
+            const uint64_t w = bblean::load_word(b_row + 8 * k);
+            for (size_t r = 0; r < kRows; ++r) {
+                intersections[r] += static_cast<uint32_t>(POPCOUNT_64(
+                    w & bblean::load_word(a_rows + r * n_bytes + 8 * k)));
+            }
+        }
+        if (n_tail != 0) {
+            const uint64_t w = bblean::load_tail(b_row + 8 * n_words, n_tail);
+            for (size_t r = 0; r < kRows; ++r) {
+                intersections[r] += static_cast<uint32_t>(
+                    POPCOUNT_64(w & bblean::load_tail(
+                                        a_rows + r * n_bytes + 8 * n_words,
+                                        n_tail)));
+            }
+        }
+        for (size_t r = 0; r < kRows; ++r) {
+            out[r * n_b + j] =
+                bblean::jt_sim(intersections[r], pops_a[r], pops_b[j]);
+        }
+    }
+}
+
+// Tanimoto similarities between all rows of x (N, F) and all rows of y (M, F),
+// with shape (N, M). The rows of x are processed in blocks of
+// kSimRowsPerBlock, split among num_threads threads
+py::array_t<double> _jt_sim_arr_arr_packed(const CArrayForcecast<uint8_t>& x,
+                                           const CArrayForcecast<uint8_t>& y,
+                                           size_t num_threads) {
+    if (x.ndim() != 2 || y.ndim() != 2) {
+        throw std::runtime_error("x and y must be 2D");
+    }
+    if (x.shape(1) != y.shape(1)) {
+        throw std::runtime_error(
+            "Shapes should be (N, F) for x and (M, F) for y");
+    }
+    if (num_threads == 0) {
+        throw std::invalid_argument("num_threads must be > 0");
+    }
+    const PackedRows a = packed_rows(x);
+    const PackedRows b = packed_rows(y);
+    py::array_t<double> out(
+        {static_cast<py::ssize_t>(a.n), static_cast<py::ssize_t>(b.n)});
+    double* out_data = out.mutable_data();
+    {
+        py::gil_scoped_release release;
+        std::vector<uint32_t> pops_a(a.n);
+        std::vector<uint32_t> pops_b(b.n);
+        bblean::popcounts(a.data, a.n, a.n_bytes, pops_a.data());
+        bblean::popcounts(b.data, b.n, b.n_bytes, pops_b.data());
+        const size_t num_blocks =
+            (a.n + kSimRowsPerBlock - 1) / kSimRowsPerBlock;
+        auto process_blocks = [&](size_t start, size_t end) {
+            for (size_t block = start; block < end; ++block) {
+                size_t i = block * kSimRowsPerBlock;
+                if (i + kSimRowsPerBlock <= a.n) {
+                    jt_sims_rows_to_rows<kSimRowsPerBlock>(
+                        a.data + i * a.n_bytes, pops_a.data() + i, b.data,
+                        pops_b.data(), b.n, a.n_bytes, out_data + i * b.n);
+                    continue;
+                }
+                for (; i < a.n; ++i) {
+                    jt_sims_rows_to_rows<1>(
+                        a.data + i * a.n_bytes, pops_a.data() + i, b.data,
+                        pops_b.data(), b.n, a.n_bytes, out_data + i * b.n);
+                }
+            }
+        };
+        // Contiguous ranges of blocks, the last one in the calling thread
+        const size_t num_used_threads =
+            std::max<size_t>(1, std::min(num_threads, num_blocks));
+        std::vector<std::thread> threads;
+        for (size_t t = 0; t + 1 < num_used_threads; ++t) {
+            threads.emplace_back(process_blocks,
+                                 num_blocks * t / num_used_threads,
+                                 num_blocks * (t + 1) / num_used_threads);
+        }
+        process_blocks(
+            num_blocks * (num_used_threads - 1) / num_used_threads, num_blocks);
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+    }
+    return out;
+}
+
 double jt_isim_unpacked_u8(const CArrayForcecast<uint8_t>& arr) {
     return jt_isim_from_sum(add_rows<uint8_t>(arr), arr.shape(0));
 }
@@ -371,6 +476,10 @@ PYBIND11_MODULE(_cpp_similarity, m) {
           "Tanimoto similarity between a matrix of packed fps and a single "
           "packed fp",
           py::arg("arr"), py::arg("vec"));
+    m.def("_jt_sim_arr_arr_packed", &_jt_sim_arr_arr_packed,
+          "Tanimoto similarities between all rows of two matrices of packed"
+          " fps",
+          py::arg("x"), py::arg("y"), py::arg("num_threads") = 1);
     m.def("jt_most_dissimilar_packed", &jt_most_dissimilar_packed,
           "Finds two fps in a packed fp array that are the most "
           "Tanimoto-dissimilar",

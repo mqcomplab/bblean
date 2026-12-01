@@ -2284,10 +2284,32 @@ def _query_idx(
         Path,
         Argument(help="Path to the index dir, or its parent dir with index files"),
     ],
-    query: Annotated[
-        str,
-        Option("-s", "--smiles"),
-    ] = "",
+    query_smiles: Annotated[
+        list[str] | None,
+        Option(
+            "-s",
+            "--smiles",
+            show_default=False,
+            help="Query smiles, can be passed multiple times",
+        ),
+    ] = None,
+    query_smiles_path: Annotated[
+        Path | None,
+        Option(
+            "--smiles-path",
+            show_default=False,
+            help="Path to a *.smi file with query smiles, one per line",
+        ),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        Option(
+            "-o",
+            "--out-dir",
+            show_default=False,
+            help="Dir to write the results to, as query-idx-results.json",
+        ),
+    ] = None,
     k: Annotated[
         int,
         Option("-k", "--num"),
@@ -2318,19 +2340,46 @@ def _query_idx(
         ),
     ] = None,
 ) -> None:
+    import dataclasses
+    import json
+
     from bblean._console import get_console
     from bblean.fingerprints import fps_from_smiles
     from bblean.ivf import IVFIndex
+    from bblean.smiles import load_smiles
 
     console = get_console()
+    queries = list(query_smiles or [])
+    if query_smiles_path is not None:
+        queries.extend(smi.strip() for smi in load_smiles(query_smiles_path))
+    if not queries:
+        raise ValueError(
+            "At least one query is required, use --smiles or --smiles-path"
+        )
     index = IVFIndex(idx_path, hash_prefix=hash_prefix)
-    query_fp = fps_from_smiles([query], kind=fp_kind, n_features=n_features, pack=True)[
-        0
+    query_fps = fps_from_smiles(queries, kind=fp_kind, n_features=n_features, pack=True)
+    results = [
+        index.search(fp, n_probe=num_probe, threshold=threshold, k=k)
+        for fp in query_fps
     ]
-    results_list = index.search(query_fp, n_probe=num_probe, threshold=threshold, k=k)
 
-    for r in results_list:
-        console.print(r)
+    for i, (smi, query_results) in enumerate(zip(queries, results)):
+        if i != 0:
+            console.print()
+        # Smiles hold brackets, which would be read as rich markup
+        console.print(smi, markup=False)
+        for r in query_results:
+            console.print(r)
+
+    if out_dir is not None:
+        out_dir.mkdir(exist_ok=True, parents=True)
+        # Map of each query smiles to its results, as {index, similarity, smi}
+        results_json = {
+            smi: [dataclasses.asdict(r) for r in query_results]
+            for smi, query_results in zip(queries, results)
+        }
+        with open(out_dir / "query-idx-results.json", mode="wt", encoding="utf-8") as f:
+            json.dump(results_json, f, indent=4)
 
 
 def _get_compact_clusters_dir(clusters_path: Path) -> Path:

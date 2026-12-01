@@ -1,4 +1,5 @@
 import os
+import sys
 import platform
 from pathlib import Path
 import tomllib
@@ -27,6 +28,10 @@ _setup_kwargs = dict(
 X86 = platform.machine().lower() in ["x86_64", "amd64", "i386", "x86", "i686"]
 APPLE_SILICON = platform.machine().lower() in ["arm64", "aarch64"]
 ARM = platform.machine().lower().startswith("arm") and not APPLE_SILICON
+
+# std::filesystem, used by the IVF extension, requires macOS >= 10.15
+if sys.platform == "darwin":
+    os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "10.15")
 
 # Build C++ extensions (recommended)
 extra_compile_args = []
@@ -60,6 +65,8 @@ if build_extensions:
 
     if _env_var_is_on("BITBIRCH_DEBUG_EXT"):
         extra_compile_args.append("-fopt-info-vec-all")  # print loop vectorization info
+    # Some functions use std::thread workers
+    thread_args = [] if WIN else ["-pthread"]
     _setup_kwargs["ext_modules"] = [
         Pybind11Extension(
             ".".join((name, "_cpp_similarity")),
@@ -67,7 +74,8 @@ if build_extensions:
             include_dirs=[pybind11.get_include()],
             language="c++",
             cxx_std=17,
-            extra_compile_args=extra_compile_args,
+            extra_compile_args=extra_compile_args + thread_args,
+            extra_link_args=thread_args,
         ),
         Pybind11Extension(
             ".".join((name, "_cpp_bitbirch")),
@@ -85,7 +93,8 @@ if build_extensions:
             include_dirs=[pybind11.get_include()],
             language="c++",
             cxx_std=17,
-            extra_compile_args=extra_compile_args,
+            extra_compile_args=extra_compile_args + thread_args,
+            extra_link_args=thread_args,
         ),
     ]
 
