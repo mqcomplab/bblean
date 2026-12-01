@@ -1,4 +1,5 @@
 import os
+import sys
 import platform
 from pathlib import Path
 import tomllib
@@ -27,6 +28,10 @@ _setup_kwargs = dict(
 X86 = platform.machine().lower() in ["x86_64", "amd64", "i386", "x86", "i686"]
 APPLE_SILICON = platform.machine().lower() in ["arm64", "aarch64"]
 ARM = platform.machine().lower().startswith("arm") and not APPLE_SILICON
+
+# std::filesystem, used by the IVF extension, requires macOS >= 10.15
+if sys.platform == "darwin":
+    os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "10.15")
 
 # Build C++ extensions (recommended)
 extra_compile_args = []
