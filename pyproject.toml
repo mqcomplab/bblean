@@ -83,6 +83,7 @@ disallow_incomplete_defs = true
 disallow_untyped_defs = true
 disallow_any_generics = true
 python_version = "3.11"
+exclude = ['^ivf-[^/]*/']
 
 [tool.coverage.run]
 omit = ["*/_legacy/*", "*/tests/*", "setup.py"]
