@@ -25,7 +25,7 @@ from bblean.utils import (
     _import_bitbirch_variant,
     batched,
     _save_compact_clusters,
-    _load_cluster_members,
+    load_cluster_members_from_dir,
     _numpy_streaming_save,
 )
 
@@ -132,14 +132,14 @@ def _compare(
     console = get_console(silent=not verbose)
 
     with console.status("[italic]Collecting labels...[/italic]", spinner="dots"):
-        clusters = _load_cluster_members(clusters_a_path)
+        clusters = load_cluster_members_from_dir(clusters_a_path)
         total = sum(len(c) for c in clusters)
         true_labels = np.empty(total, dtype=np.uint64)
         for i, mol_ids in enumerate(clusters):
             true_labels[mol_ids] = i
         idxs_a = np.concatenate(clusters[:top])
 
-        clusters = _load_cluster_members(clusters_b_path)
+        clusters = load_cluster_members_from_dir(clusters_b_path)
         total = sum(len(c) for c in clusters)
         pred_labels = np.empty(total, dtype=np.uint64)
         for i, mol_ids in enumerate(clusters):
@@ -270,7 +270,7 @@ def _table_summary(
     console = get_console(silent=not verbose)
     # Imports may take a bit of time since sklearn is slow, so start the spinner here
     with console.status("[italic]Analyzing clusters...[/italic]", spinner="dots"):
-        clusters = _load_cluster_members(clusters_path)
+        clusters = load_cluster_members_from_dir(clusters_path)
         if clusters_path.is_dir():
             clusters_dir = clusters_path
         else:
