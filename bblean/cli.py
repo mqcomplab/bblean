@@ -25,7 +25,7 @@ from bblean.utils import (
     _import_bitbirch_variant,
     batched,
     _save_compact_clusters,
-    _load_cluster_members,
+    load_cluster_members_from_dir,
     _numpy_streaming_save,
 )
 
@@ -132,14 +132,14 @@ def _compare(
     console = get_console(silent=not verbose)
 
     with console.status("[italic]Collecting labels...[/italic]", spinner="dots"):
-        clusters = _load_cluster_members(clusters_a_path)
+        clusters = load_cluster_members_from_dir(clusters_a_path)
         total = sum(len(c) for c in clusters)
         true_labels = np.empty(total, dtype=np.uint64)
         for i, mol_ids in enumerate(clusters):
             true_labels[mol_ids] = i
         idxs_a = np.concatenate(clusters[:top])
 
-        clusters = _load_cluster_members(clusters_b_path)
+        clusters = load_cluster_members_from_dir(clusters_b_path)
         total = sum(len(c) for c in clusters)
         pred_labels = np.empty(total, dtype=np.uint64)
         for i, mol_ids in enumerate(clusters):
@@ -270,7 +270,7 @@ def _table_summary(
     console = get_console(silent=not verbose)
     # Imports may take a bit of time since sklearn is slow, so start the spinner here
     with console.status("[italic]Analyzing clusters...[/italic]", spinner="dots"):
-        clusters = _load_cluster_members(clusters_path)
+        clusters = load_cluster_members_from_dir(clusters_path)
         if clusters_path.is_dir():
             clusters_dir = clusters_path
         else:
@@ -1168,16 +1168,6 @@ def _guess_threshold(
     console.print(f"Estimated optimal threshold: {thresh:.4f}")
 
 
-def _resolve_compact_cluster_files(
-    compact_cluster_files: bool | None, build_idx: bool
-) -> bool:
-    if not build_idx:
-        return bool(compact_cluster_files)
-    if compact_cluster_files is False:
-        raise ValueError("--no-compact-cluster-files can't be used with --build-idx")
-    return True
-
-
 @app.command("run")
 def _run(
     ctx: Context,
@@ -1349,23 +1339,35 @@ def _run(
     ] = True,
     build_idx: Annotated[
         bool,
-        Option("--build-idx/--no-build-idx", hidden=True),
+        Option(
+            "--build-idx/--no-build-idx",
+            help="Build an IVF index for similarity search after clustering."
+            " Experimental option, subject to change",
+        ),
     ] = False,
     compact_cluster_files: Annotated[
-        bool | None,
+        bool,
         Option(
             "--compact-cluster-files/--no-compact-cluster-files",
             help="Save clusters as cluster-idxs.npy and cluster-offsets.npy instead of"
             " clusters.pkl",
         ),
-    ] = None,
+    ] = True,
     idx_method: Annotated[
         str,
-        Option("--idx-method", hidden=True),
+        Option(
+            "--idx-method",
+            help="Coarse clustering method of the IVF index built with --build-idx",
+        ),
     ] = "greedy-heuristic",
     idx_n_clusters: Annotated[
         int | None,
-        Option("--n-clusters", hidden=True),
+        Option(
+            "--n-clusters",
+            help="Num. coarse clusters of the IVF index built with --build-idx,"
+            " by default the square root of the num. fingerprints",
+            show_default=False,
+        ),
     ] = None,
 ) -> None:
     r"""Run standard, serial BitBIRCH clustering over `*.npy` fingerprint files"""
@@ -1382,10 +1384,8 @@ def _run(
         refine_num = 1
     ctx.params["refine_rounds"] = refine_rounds
     ctx.params["refine_num"] = refine_num
-    compact_cluster_files = _resolve_compact_cluster_files(
-        compact_cluster_files, build_idx
-    )
-    ctx.params["compact_cluster_files"] = compact_cluster_files
+    if build_idx and not compact_cluster_files:
+        raise ValueError("--no-compact-cluster-files can't be used with --build-idx")
 
     BitBirch, set_merge = _import_bitbirch_variant(variant)
 
@@ -1755,23 +1755,35 @@ def _multiround(
     ] = True,
     build_idx: Annotated[
         bool,
-        Option("--build-idx/--no-build-idx", hidden=True),
+        Option(
+            "--build-idx/--no-build-idx",
+            help="Build an IVF index for similarity search after clustering."
+            " Experimental option, subject to change",
+        ),
     ] = False,
     compact_cluster_files: Annotated[
-        bool | None,
+        bool,
         Option(
             "--compact-cluster-files/--no-compact-cluster-files",
             help="Save clusters as cluster-idxs.npy and cluster-offsets.npy instead of"
             " clusters.pkl",
         ),
-    ] = None,
+    ] = True,
     idx_method: Annotated[
         str,
-        Option("--idx-method", hidden=True),
+        Option(
+            "--idx-method",
+            help="Coarse clustering method of the IVF index built with --build-idx",
+        ),
     ] = "greedy-heuristic",
     idx_n_clusters: Annotated[
         int | None,
-        Option("--n-clusters", hidden=True),
+        Option(
+            "--n-clusters",
+            help="Num. coarse clusters of the IVF index built with --build-idx,"
+            " by default the square root of the num. fingerprints",
+            show_default=False,
+        ),
     ] = None,
 ) -> None:
     r"""Run multi-round BitBIRCH clustering, optionally parallelize over `*.npy` files"""  # noqa:E501
@@ -1780,10 +1792,8 @@ def _multiround(
     from bblean.fingerprints import _get_fps_file_num
 
     console = get_console(silent=not verbose)
-    compact_cluster_files = _resolve_compact_cluster_files(
-        compact_cluster_files, build_idx
-    )
-    ctx.params["compact_cluster_files"] = compact_cluster_files
+    if build_idx and not compact_cluster_files:
+        raise ValueError("--no-compact-cluster-files can't be used with --build-idx")
 
     # Set multiprocessing start method
     if fork and not sys.platform == "linux":
@@ -2278,7 +2288,7 @@ def _split_fps(
     )
 
 
-@app.command("ls-idx", hidden=True)
+@app.command("ls-idx")
 def _ls_idx(
     out_dir: Annotated[
         Path,
@@ -2310,7 +2320,7 @@ def _ls_idx(
             console.print(f"    [cyan]{key}[/cyan]: {escape(str(value))}")
 
 
-@app.command("query-idx", hidden=True)
+@app.command("query-idx")
 def _query_idx(
     idx_path: Annotated[
         Path,
@@ -2372,6 +2382,7 @@ def _query_idx(
         ),
     ] = None,
 ) -> None:
+    r"""Search an IVF index for the molecules most similar to query smiles"""
     import dataclasses
     import json
 
@@ -2454,7 +2465,7 @@ def _merge_fps_files_in_chunks(
     del out
 
 
-@app.command("build-idx", hidden=True)
+@app.command("build-idx")
 def _build_idx(
     clusters_path: Annotated[
         Path,
@@ -2509,10 +2520,9 @@ def _build_idx(
         Option(
             "--search-routing-method",
             help="How queries are routed to coarse clusters:"
-            " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<num>"
-            " (num summaries per coarse cluster, e.g. coarse-summary-4)",
+            " medoid|linear|sublinear",
         ),
-    ] = "coarse-summary-64",
+    ] = "sublinear",
     compact_index: Annotated[
         bool,
         Option(
@@ -2557,6 +2567,10 @@ def _build_idx(
         Option("--verbose/--no-verbose"),
     ] = True,
 ) -> None:
+    r"""Build an IVF index for similarity search from clustering results
+
+    Experimental command, subject to change
+    """
     import numpy as np
     from bblean.utils import _has_files_or_valid_symlinks, _load_compact_clusters
     from bblean.ivf import (

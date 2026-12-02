@@ -21,6 +21,8 @@ __all__ = [
     "min_safe_uint",
     "cpp_extensions_are_enabled",
     "cpp_extensions_are_installed",
+    "load_cluster_members",
+    "load_cluster_members_from_dir",
 ]
 
 _T = tp.TypeVar("_T")
@@ -241,13 +243,32 @@ def _load_compact_clusters(
     return idxs, offsets
 
 
-def _load_cluster_members(path: Path, use_global: bool = False) -> list[list[int]]:
-    r"""Load clusters from a pickle file, or from a dir with either format
+def load_cluster_members(
+    idxs_path: Path | str, offsets_path: Path | str
+) -> list[list[int]]:
+    r"""Load clusters saved in compact format as lists of molecule indices
 
-    In a dir, ``clusters.pkl`` or ``cluster-idxs.npy`` + ``cluster-offsets.npy`` are
-    loaded (``global-*`` if ``use_global``). If both formats are present an error is
-    raised
+    ``idxs_path`` and ``offsets_path`` are the ``cluster-idxs.npy`` and
+    ``cluster-offsets.npy`` files (or ``global-cluster-*.npy`` for global clusters)
+    written by ``bb run`` or ``bb multiround`` with ``--compact-cluster-files``. The
+    members of cluster ``i`` are ``idxs[offsets[i]:offsets[i + 1]]``
     """
+    idxs = np.load(idxs_path, mmap_mode="r")
+    offsets = np.load(offsets_path)
+    return [idxs[offsets[i] : offsets[i + 1]].tolist() for i in range(len(offsets) - 1)]
+
+
+def load_cluster_members_from_dir(
+    path: Path | str, use_global: bool = False
+) -> list[list[int]]:
+    r"""Load clusters as lists of molecule indices, from a dir or a pickle file
+
+    ``path`` is a dir written by ``bb run`` or ``bb multiround``, or a
+    ``clusters.pkl`` file. In a dir, ``clusters.pkl`` or ``cluster-idxs.npy`` +
+    ``cluster-offsets.npy`` are loaded (``global-*`` if ``use_global``). If both
+    formats are present an error is raised
+    """
+    path = Path(path)
     if not path.is_dir():
         with open(path, mode="rb") as f:
             return pickle.load(f)
@@ -261,5 +282,4 @@ def _load_cluster_members(path: Path, use_global: bool = False) -> list[list[int
             return pickle.load(f)
     if not npy_path.is_file():
         raise FileNotFoundError(f"Neither {pkl_path.name} nor {npy_path.name} found")
-    idxs, offsets = _load_compact_clusters(path, prefix)
-    return [idxs[offsets[i] : offsets[i + 1]].tolist() for i in range(len(offsets) - 1)]
+    return load_cluster_members(npy_path, path / f"{prefix}-offsets.npy")
