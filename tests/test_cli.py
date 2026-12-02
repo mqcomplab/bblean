@@ -512,6 +512,9 @@ def _write_fake_fps_and_smiles(dir: Path, num: int) -> None:
     (dir / "molecules.smi").write_text("".join(lines))
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Smiles won't be returned when searching index:UserWarning"
+)
 def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     import hashlib
     import json
@@ -668,6 +671,9 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     assert "    has_smiles: True" in lines
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Smiles won't be returned when searching index:UserWarning"
+)
 def test_run_build_idx_is_timed(tmp_path: Path) -> None:
     import json
 
@@ -695,6 +701,9 @@ def test_run_build_idx_is_timed(tmp_path: Path) -> None:
     assert not (idx_dirs[0] / "timings.json").exists()
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Smiles won't be returned when searching index:UserWarning"
+)
 def test_multiround_build_idx_is_timed(tmp_path: Path) -> None:
     import json
 
