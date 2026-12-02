@@ -1,4 +1,3 @@
-import pickle
 import numpy as np
 from pathlib import Path
 
@@ -7,6 +6,7 @@ from typer.testing import CliRunner
 
 from bblean.cli import app
 from bblean.fingerprints import make_fake_fingerprints
+from bblean.utils import load_cluster_members_from_dir
 
 
 def test_umap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -305,8 +305,7 @@ def test_multiround(tmp_path: Path) -> None:
             "--no-monitor-mem",
         ],
     )
-    with open(out_dir / "clusters.pkl", mode="rb") as f:
-        obj = pickle.load(f)
+    obj = load_cluster_members_from_dir(out_dir)
     assert result.exit_code == 0
     assert EXPECT_MULTIROUND_CLUSTERS == obj[: len(EXPECT_MULTIROUND_CLUSTERS)]
 
@@ -348,8 +347,7 @@ def test_run(tmp_path: Path) -> None:
             "--no-monitor-mem",
         ],
     )
-    with open(out_dir / "clusters.pkl", mode="rb") as f:
-        obj = pickle.load(f)
+    obj = load_cluster_members_from_dir(out_dir)
     assert result.exit_code == 0
     assert obj[:13] == ids_expect
 

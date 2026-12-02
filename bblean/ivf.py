@@ -511,7 +511,13 @@ class _CoarseClusterCentralsWriter:
 
 @dataclasses.dataclass
 class SearchResult:
-    r""":meta private:"""
+    r"""Molecule found by ``IVFIndex.search``
+
+    ``index`` is the position of the molecule in the indexed fps, ``similarity`` its
+    Tanimoto similarity to the query, and ``smi`` its smiles, if the index has them
+
+    .. warning:: Experimental, subject to change
+    """
 
     index: int
     similarity: float
@@ -728,9 +734,9 @@ def build_index_dir(
     num_threads: int | None = None,
     **method_kwargs: tp.Any,
 ) -> None:
-    r""":meta private:
+    r"""Build an IVF index from bitbirch clusters into ``idx_dir``
 
-    Build an IVF index from bitbirch clusters into ``idx_dir``
+    .. warning:: Experimental, subject to change
 
     Nothing is returned, open the index for searching with ``IVFIndex(idx_dir)``.
     ``fps`` may be memory-mapped, the coarse-cluster-ordered fps are written one
@@ -984,9 +990,9 @@ def _resolve_idx_dir(path: Path, hash_prefix: str | None) -> Path:
 
 
 class IVFIndex:
-    r""":meta private:
+    r"""Inverted File (IVF) index for efficient similarity search of fingerprints
 
-    Inverted File (IVF) index for efficient similarity search of chemical fingerprints.
+    .. warning:: Experimental, subject to change
 
     Opens an index dir written by ``build_index_dir``. ``idx_dir`` may also be a
     clusters dir holding ``build-idx-<hash>`` index dirs, if there are several of them
