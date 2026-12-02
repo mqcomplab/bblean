@@ -585,23 +585,23 @@ struct CoarseClusterFilesConfig {
     bool compact_index;
     bool central_is_medoid;
     size_t summaries_per_coarse_cluster;
-    size_t fine_summary_div;
+    size_t fps_per_fine_summary;
     size_t summary_sample_size_factor;
     size_t summary_num_passes;
 };
 
 bool uses_summaries(const CoarseClusterFilesConfig& config) {
     return config.summaries_per_coarse_cluster != 0 ||
-           config.fine_summary_div != 0;
+           config.fps_per_fine_summary != 0;
 }
 
 // Number of summaries of a unit with unit_size fps. Equivalent to
 // bblean.ivf._num_unit_summaries
 size_t num_unit_summaries(size_t unit_size,
                           const CoarseClusterFilesConfig& config) {
-    if (config.fine_summary_div != 0) {
-        return (unit_size + config.fine_summary_div - 1) /
-               config.fine_summary_div;
+    if (config.fps_per_fine_summary != 0) {
+        return (unit_size + config.fps_per_fine_summary - 1) /
+               config.fps_per_fine_summary;
     }
     return std::min(unit_size, config.summaries_per_coarse_cluster);
 }
@@ -935,7 +935,7 @@ void write_coarse_cluster_files(
     const CArrayForcecast<int64_t>& coarse_offsets, bool compact_index,
     const std::string& coarse_central_kind,
     const CArrayForcecast<int64_t>& unit_offsets,
-    size_t summaries_per_coarse_cluster, size_t fine_summary_div,
+    size_t summaries_per_coarse_cluster, size_t fps_per_fine_summary,
     size_t summary_sample_size_factor, size_t summary_num_passes,
     size_t num_io_threads) {
     if (fps.ndim() != 2 || coarse_idxs.ndim() != 1) {
@@ -949,7 +949,7 @@ void write_coarse_cluster_files(
         throw std::invalid_argument(
             "coarse_central_kind must be 'centroid' or 'medoid'");
     }
-    if ((summaries_per_coarse_cluster != 0 || fine_summary_div != 0) &&
+    if ((summaries_per_coarse_cluster != 0 || fps_per_fine_summary != 0) &&
         summary_sample_size_factor == 0) {
         throw std::invalid_argument("summary_sample_size_factor must be > 0");
     }
@@ -961,7 +961,7 @@ void write_coarse_cluster_files(
         compact_index,
         coarse_central_kind == "medoid",
         summaries_per_coarse_cluster,
-        fine_summary_div,
+        fps_per_fine_summary,
         summary_sample_size_factor,
         summary_num_passes};
     const size_t n_bytes = config.n_bytes;
@@ -1140,7 +1140,8 @@ PYBIND11_MODULE(_cpp_ivf, m) {
           py::arg("idx_dir"), py::arg("fps"), py::arg("coarse_idxs"),
           py::arg("coarse_offsets"), py::arg("compact_index"),
           py::arg("coarse_central_kind"), py::arg("unit_offsets"),
-          py::arg("summaries_per_coarse_cluster"), py::arg("fine_summary_div"),
+          py::arg("summaries_per_coarse_cluster"),
+          py::arg("fps_per_fine_summary"),
           py::arg("summary_sample_size_factor"), py::arg("summary_num_passes"),
           py::arg("num_io_threads"));
 }

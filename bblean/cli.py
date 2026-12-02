@@ -2509,10 +2509,9 @@ def _build_idx(
         Option(
             "--search-routing-method",
             help="How queries are routed to coarse clusters:"
-            " coarse-cluster-medoid|coarse-cluster-centroid|coarse-summary-<num>"
-            " (num summaries per coarse cluster, e.g. coarse-summary-4)",
+            " medoid|linear|sublinear",
         ),
-    ] = "coarse-summary-64",
+    ] = "sublinear",
     compact_index: Annotated[
         bool,
         Option(

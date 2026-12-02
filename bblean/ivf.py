@@ -33,8 +33,22 @@ _PREDICT_BATCH_SIZE = 16384
 IDX_DIR_PREFIX = "build-idx-"
 CONFIG_FILE_NAME = "build-idx-config.json"
 _SEARCH_ROUTING_METHODS = ("coarse-cluster-medoid", "coarse-cluster-centroid")
-_SUMMARY_ROUTING_PREFIX = "coarse-summary-"
-_FINE_SUMMARY_ROUTING_PREFIX = "fine-summary-div"
+_SUBLINEAR_ROUTING_PREFIX = "sublinear-coarse-"
+_LINEAR_ROUTING_PREFIX = "linear-fine-"
+_LINEAR_ROUTING_SUFFIX = "fp"
+_ROUTING_METHOD_ALIASES = {
+    "medoid": "coarse-cluster-medoid",
+    "sublinear": "sublinear-coarse-64",
+    "sublinear-coarse": "sublinear-coarse-64",
+    "linear": "linear-fine-32fp",
+    "linear-fine": "linear-fine-32fp",
+}
+# Routing method names written to build-idx-config.json by older versions, mapped
+# to the (prefix, suffix) of their current names
+_LEGACY_ROUTING_PREFIXES = {
+    "coarse-summary-": (_SUBLINEAR_ROUTING_PREFIX, ""),
+    "fine-summary-div": (_LINEAR_ROUTING_PREFIX, _LINEAR_ROUTING_SUFFIX),
+}
 _SUMMARY_SAMPLE_SIZE_FACTOR = 64
 _SUMMARY_NUM_PASSES = 2
 _DEFAULT_SUMMARY_ROUTING_KWARGS = {
@@ -178,29 +192,50 @@ else:
 def _summary_params_from_routing_method(
     search_routing_method: str,
 ) -> tuple[int, int]:
-    r"""(summaries_per_coarse_cluster, fine_summary_div) of a routing method
+    r"""(summaries_per_coarse_cluster, fps_per_fine_summary) of a routing method
 
-    'coarse-summary-<num>' gives (num, 0), 'fine-summary-div<num>' gives (0, num),
+    'sublinear-coarse-<num>' gives (num, 0), 'linear-fine-<num>fp' gives (0, num),
     and methods that don't use summaries give (0, 0). Raises if the method is not
     supported
     """
     if search_routing_method in _SEARCH_ROUTING_METHODS:
         return 0, 0
-    for prefix in (_SUMMARY_ROUTING_PREFIX, _FINE_SUMMARY_ROUTING_PREFIX):
-        num_str = search_routing_method.removeprefix(prefix)
-        if (
-            search_routing_method.startswith(prefix)
-            and num_str.isdigit()
-            and int(num_str) > 0
-        ):
-            if prefix == _SUMMARY_ROUTING_PREFIX:
-                return int(num_str), 0
-            return 0, int(num_str)
+    num_str = search_routing_method.removeprefix(_SUBLINEAR_ROUTING_PREFIX)
+    if (
+        search_routing_method.startswith(_SUBLINEAR_ROUTING_PREFIX)
+        and num_str.isdigit()
+        and int(num_str) > 0
+    ):
+        return int(num_str), 0
+    num_str = search_routing_method.removeprefix(_LINEAR_ROUTING_PREFIX)
+    num_str = num_str.removesuffix(_LINEAR_ROUTING_SUFFIX)
+    if (
+        search_routing_method.startswith(_LINEAR_ROUTING_PREFIX)
+        and search_routing_method.endswith(_LINEAR_ROUTING_SUFFIX)
+        and num_str.isdigit()
+        and int(num_str) > 0
+    ):
+        return 0, int(num_str)
     raise ValueError(
         f"Unsupported search routing method '{search_routing_method}', supported:"
-        f" {', '.join(_SEARCH_ROUTING_METHODS)} or"
-        f" '{_SUMMARY_ROUTING_PREFIX}<num>' (num a positive integer)"
+        " 'medoid', 'linear' or 'sublinear'"
     )
+
+
+def _resolve_routing_method(search_routing_method: str) -> str:
+    r"""Full name of a routing method, given its full name or an alias"""
+    return _ROUTING_METHOD_ALIASES.get(search_routing_method, search_routing_method)
+
+
+def _routing_method_from_saved_name(search_routing_method: str) -> str:
+    r"""Current name of a routing method read from build-idx-config.json, which may
+    have been written by an older version with a legacy name
+    """
+    for legacy_prefix, (prefix, suffix) in _LEGACY_ROUTING_PREFIXES.items():
+        if search_routing_method.startswith(legacy_prefix):
+            num_str = search_routing_method.removeprefix(legacy_prefix)
+            return f"{prefix}{num_str}{suffix}"
+    return search_routing_method
 
 
 def _calc_unit_offsets(
@@ -233,10 +268,10 @@ def _calc_unit_offsets(
 def _num_unit_summaries(
     unit_sizes: NDArray[np.int64],
     summaries_per_coarse_cluster: int,
-    fine_summary_div: int,
+    fps_per_fine_summary: int,
 ) -> NDArray[np.int64]:
-    if fine_summary_div:
-        return -(-unit_sizes // fine_summary_div)
+    if fps_per_fine_summary:
+        return -(-unit_sizes // fps_per_fine_summary)
     return np.minimum(unit_sizes, summaries_per_coarse_cluster)
 
 
@@ -351,7 +386,7 @@ class _CoarseClusterSummariesWriter:
     The units of the coarse clusters are given by ``unit_offsets`` (into the
     coarse-cluster-ordered fps), which include the ``coarse_offsets``. Each unit is
     split into ``min(unit_size, summaries_per_coarse_cluster)`` summaries, or into
-    ``ceil(unit_size / fine_summary_div)`` if ``fine_summary_div`` is nonzero.
+    ``ceil(unit_size / fps_per_fine_summary)`` if ``fps_per_fine_summary`` is nonzero.
 
     Coarse clusters are written one at a time, in order, with ``write``.
 
@@ -368,7 +403,7 @@ class _CoarseClusterSummariesWriter:
         coarse_offsets: NDArray[np.int64],
         unit_offsets: NDArray[np.int64],
         summaries_per_coarse_cluster: int,
-        fine_summary_div: int,
+        fps_per_fine_summary: int,
         num_bits: int,
         sample_size_factor: int,
         num_passes: int,
@@ -382,7 +417,7 @@ class _CoarseClusterSummariesWriter:
         self._unit_offsets = unit_offsets
         self._coarse_first_units = coarse_first_units
         self._unit_nums_summaries = _num_unit_summaries(
-            np.diff(unit_offsets), summaries_per_coarse_cluster, fine_summary_div
+            np.diff(unit_offsets), summaries_per_coarse_cluster, fps_per_fine_summary
         )
         unit_summary_offsets = np.concatenate(
             [[0], np.cumsum(self._unit_nums_summaries)]
@@ -614,7 +649,7 @@ def _py_write_coarse_cluster_files(
     coarse_central_kind: str,
     unit_offsets: NDArray[np.int64],
     summaries_per_coarse_cluster: int,
-    fine_summary_div: int,
+    fps_per_fine_summary: int,
     summary_sample_size_factor: int,
     summary_num_passes: int,
     num_io_threads: int,
@@ -624,7 +659,7 @@ def _py_write_coarse_cluster_files(
     The fps of coarse cluster ``j`` are
     ``fps[coarse_idxs[coarse_offsets[j]:coarse_offsets[j + 1]]]``. Queries are routed
     with the ``coarse_central_kind`` ('centroid' or 'medoid') central of each coarse
-    cluster if ``summaries_per_coarse_cluster`` and ``fine_summary_div`` are 0,
+    cluster if ``summaries_per_coarse_cluster`` and ``fps_per_fine_summary`` are 0,
     otherwise with the summaries of its units (see ``_CoarseClusterSummariesWriter``).
     ``num_io_threads`` is only used by the C++ implementation, here the coarse
     clusters are processed serially
@@ -639,7 +674,7 @@ def _py_write_coarse_cluster_files(
             idx_dir / "global-cluster-fps-packed.npy", np.uint8, (fps.shape[1],)
         )
     routing_writer: _CoarseClusterCentralsWriter | _CoarseClusterSummariesWriter
-    if summaries_per_coarse_cluster == 0 and fine_summary_div == 0:
+    if summaries_per_coarse_cluster == 0 and fps_per_fine_summary == 0:
         routing_writer = _CoarseClusterCentralsWriter(idx_dir, coarse_central_kind)
     else:
         routing_writer = _CoarseClusterSummariesWriter(
@@ -647,7 +682,7 @@ def _py_write_coarse_cluster_files(
             coarse_offsets,
             unit_offsets,
             summaries_per_coarse_cluster,
-            fine_summary_div,
+            fps_per_fine_summary,
             fps.shape[1] * 8,
             summary_sample_size_factor,
             summary_num_passes,
@@ -684,7 +719,7 @@ def build_index_dir(
     sort: bool = True,
     direct_reassignment: bool = False,
     split_large_clusters: bool = True,
-    search_routing_method: str = "coarse-summary-64",
+    search_routing_method: str = "sublinear",
     compact_index: bool = True,
     method: str = "greedy-heuristic",
     random_state: int | None = 42,
@@ -710,10 +745,9 @@ def build_index_dir(
     ``split_large_clusters`` is True, fine clusters with more than
     ``ceil(N / n_clusters)`` members are bisected before the coarse clustering.
     ``random_state`` is only used by the k-means methods. ``search_routing_method``
-    selects how queries are routed to coarse clusters: 'coarse-cluster-medoid' or
-    'coarse-cluster-centroid' compare the query with one representative per coarse
-    cluster, 'coarse-summary-<num>' (e.g. 'coarse-summary-4') splits each coarse
-    cluster into ``num`` summaries and scores the query against all of them (this
+    selects how queries are routed to coarse clusters: 'medoid' compares the query
+    with one representative per coarse cluster, 'linear' and 'sublinear' split the
+    coarse clusters into summaries and score the query against all of them (this
     follows Miroslav Lzicar's summary routing). ``compact_index``: Encode index in
     a compact manner, around 4x smaller but 15-20% slower search. ``num_io_threads``
     is the number of coarse clusters whose fps are read (and processed) at the same
@@ -747,13 +781,12 @@ def build_index_dir(
     # split_large_clusters partly compensates for the lack of weights in unweighted
     # methods, in weighted methods it mostly has no effect, or slightly worsens
     # results
-    summaries_per_coarse_cluster, fine_summary_div = (
+    search_routing_method = _resolve_routing_method(search_routing_method)
+    summaries_per_coarse_cluster, fps_per_fine_summary = (
         _summary_params_from_routing_method(search_routing_method)
     )
-    if fine_summary_div and direct_reassignment:
-        raise ValueError(
-            "direct_reassignment is not supported by 'fine-summary-div<num>' routing"
-        )
+    if fps_per_fine_summary and direct_reassignment:
+        raise ValueError("direct_reassignment is not supported by 'linear' routing")
     # Gap escapes and popcounts are uint16
     if compact_index and fps.shape[1] * 8 > np.iinfo(np.uint16).max:
         raise ValueError("compact_index supports fps of at most 65535 bits")
@@ -781,7 +814,7 @@ def build_index_dir(
         "compact_index": compact_index,
         "search_routing_method": search_routing_method,
     }
-    if summaries_per_coarse_cluster or fine_summary_div:
+    if summaries_per_coarse_cluster or fps_per_fine_summary:
         config["summary_build_params"] = {
             "sample_size_factor": _SUMMARY_SAMPLE_SIZE_FACTOR,
             "num_passes": _SUMMARY_NUM_PASSES,
@@ -899,7 +932,7 @@ def build_index_dir(
         coarse_central_kind = "medoid"
     else:
         coarse_central_kind = "centroid"
-    if fine_summary_div:
+    if fps_per_fine_summary:
         unit_offsets = _calc_unit_offsets(
             member_idxs, member_offsets, coarse_idxs, coarse_offsets
         )
@@ -914,7 +947,7 @@ def build_index_dir(
         coarse_central_kind,
         unit_offsets,
         summaries_per_coarse_cluster,
-        fine_summary_div,
+        fps_per_fine_summary,
         _SUMMARY_SAMPLE_SIZE_FACTOR,
         _SUMMARY_NUM_PASSES,
         num_io_threads,
@@ -965,7 +998,7 @@ class IVFIndex:
     (``coarse_cluster_offsets``), ``original_fp_idxs`` maps them back to their
     original indices.
 
-    ``routing_kwargs`` are only supported by 'coarse-summary-<num>' routing:
+    ``routing_kwargs`` are only supported by 'linear' and 'sublinear' routing:
     ``margin_std_devs_num`` (default 2.0, must be >= 0) is the margin added to the
     expected intersection of each summary, in standard deviations, and
     ``extra_margin_weight`` (default 0.75, must be >= 0) weighs an extra margin that
@@ -980,11 +1013,12 @@ class IVFIndex:
     ) -> None:
         idx_dir = _resolve_idx_dir(Path(idx_dir), hash_prefix)
         with open(idx_dir / CONFIG_FILE_NAME, mode="rt", encoding="utf-8") as f:
-            search_routing_method = json.load(f)["search_routing_method"]
-        summaries_per_coarse_cluster, fine_summary_div = (
+            saved_routing_method = json.load(f)["search_routing_method"]
+        search_routing_method = _routing_method_from_saved_name(saved_routing_method)
+        summaries_per_coarse_cluster, fps_per_fine_summary = (
             _summary_params_from_routing_method(search_routing_method)
         )
-        uses_summaries = bool(summaries_per_coarse_cluster or fine_summary_div)
+        uses_summaries = bool(summaries_per_coarse_cluster or fps_per_fine_summary)
         if not uses_summaries and routing_kwargs:
             raise ValueError(
                 f"routing_kwargs are not supported by '{search_routing_method}'"

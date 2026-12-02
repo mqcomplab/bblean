@@ -547,7 +547,7 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     assert first_idx_dir.name == f"build-idx-{config_hash}"
     config = json.loads(config_bytes)
     assert config["has_smiles"] is False
-    assert config["search_routing_method"] == "coarse-summary-64"
+    assert config["search_routing_method"] == "sublinear-coarse-64"
     assert "total" in json.loads((first_idx_dir / "timings.json").read_text())
     assert not (first_idx_dir / "monitor-rss.csv").exists()
 
@@ -566,7 +566,7 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
             "--method",
             "kmeans",
             "--search-routing-method",
-            "coarse-cluster-medoid",
+            "medoid",
             "-s",
             str(in_dir / "molecules.smi"),
             "--monitor-mem-seconds",
@@ -581,6 +581,7 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     config = json.loads((second_idx_dir / "build-idx-config.json").read_text())
     assert config["has_smiles"] is True
     assert config["method"] == "kmeans"
+    assert config["search_routing_method"] == "coarse-cluster-medoid"
     assert not list(out_dir.glob("tmp*"))
 
     query_args = ["query-idx", "-s", "CCO", "-k", "2"]
