@@ -53,13 +53,16 @@ def test_cpp_query_candidates_and_sims_match_python() -> None:
 
 @pytest.mark.parametrize("compact_index", [True, False])
 @pytest.mark.parametrize(
-    "coarse_central_kind, summaries_per_coarse_cluster",
+    "coarse_central_kind, summaries_per_coarse_cluster, fine_summary_div",
     [
-        ("centroid", 0),
-        ("medoid", 0),
-        ("centroid", 1),
-        ("centroid", 3),
-        ("centroid", 64),
+        ("centroid", 0, 0),
+        ("medoid", 0, 0),
+        ("centroid", 1, 0),
+        ("centroid", 3, 0),
+        ("centroid", 64, 0),
+        ("centroid", 0, 1),
+        ("centroid", 0, 4),
+        ("centroid", 0, 32),
     ],
 )
 def test_cpp_write_coarse_cluster_files_match_python(
@@ -67,6 +70,7 @@ def test_cpp_write_coarse_cluster_files_match_python(
     compact_index: bool,
     coarse_central_kind: str,
     summaries_per_coarse_cluster: int,
+    fine_summary_div: int,
 ) -> None:
     _cpp_ivf = pytest.importorskip("bblean._cpp_ivf")
     from bblean.ivf import _py_write_coarse_cluster_files
@@ -85,13 +89,21 @@ def test_cpp_write_coarse_cluster_files_match_python(
         # Empty coarse cluster, medoids are undefined for them
         offsets = np.concatenate([offsets[:5], offsets[4:]])
     offsets = offsets.astype(np.int64)
+    if fine_summary_div:
+        # Units of 1 fp, and units larger than fine_summary_div
+        unit_cuts = rng.integers(0, num_fps, size=300)
+        unit_offsets = np.unique(np.concatenate([offsets, unit_cuts, [2, 4, 5]]))
+    else:
+        unit_offsets = offsets
     args = (
         fps,
         coarse_idxs,
         offsets,
         compact_index,
         coarse_central_kind,
+        unit_offsets.astype(np.int64),
         summaries_per_coarse_cluster,
+        fine_summary_div,
         64,
         2,
     )
@@ -195,7 +207,7 @@ def test_compact_index_search_matches_packed(tmp_path: Path) -> None:
     member_idxs = rng.permutation(num_fps).astype(np.int64)
     member_offsets = np.arange(0, num_fps + 1, 10, dtype=np.int64)
     centrals = fps[member_idxs[member_offsets[:-1]]]
-    for routing in ("coarse-cluster-medoid", "coarse-summary-2"):
+    for routing in ("coarse-cluster-medoid", "coarse-summary-2", "fine-summary-div4"):
         results = []
         for compact_index in (True, False):
             idx_dir = tmp_path / f"{routing}-{compact_index}"
@@ -246,6 +258,8 @@ def test_resolve_idx_dir(tmp_path: Path) -> None:
         ("greedy-heuristic", "coarse-cluster-centroid", True),
         ("kmeans", "coarse-cluster-medoid", False),
         ("kmeans-weighted-normalized", "coarse-summary-4", True),
+        ("greedy-heuristic", "fine-summary-div32", True),
+        ("kmeans-weighted", "fine-summary-div4", False),
     ],
 )
 def test_build_index_dir_exhaustive_search_finds_queries(
@@ -293,3 +307,74 @@ def test_build_index_dir_exhaustive_search_finds_queries(
     for i in range(0, num_fps, 40):
         results = idx.search(fps[i], k=1, n_probe=num_coarse_clusters)
         assert results[0].similarity == 1.0
+
+
+def test_calc_unit_offsets() -> None:
+    from bblean.ivf import _calc_unit_offsets
+
+    # Fine clusters {0, 3}, {1, 4, 5}, {2}. Coarse cluster 0 holds all of fine
+    # cluster 0 and part of fine cluster 1, coarse cluster 1 is empty, and coarse
+    # cluster 2 holds the rest of fine cluster 1, and fine cluster 2
+    member_idxs = np.array([0, 3, 1, 4, 5, 2], dtype=np.int64)
+    member_offsets = np.array([0, 2, 5, 6], dtype=np.int64)
+    coarse_idxs = np.array([3, 0, 1, 4, 5, 2], dtype=np.int64)
+    coarse_offsets = np.array([0, 4, 4, 6], dtype=np.int64)
+    unit_offsets = _calc_unit_offsets(
+        member_idxs, member_offsets, coarse_idxs, coarse_offsets
+    )
+    np.testing.assert_array_equal(unit_offsets, [0, 2, 4, 5, 6])
+
+
+def test_fine_summary_num_summaries(tmp_path: Path) -> None:
+    from bblean.fingerprints import make_fake_fingerprints
+    from bblean.ivf import build_index_dir, _calc_unit_offsets
+
+    rng = np.random.default_rng(0)
+    num_fps = 600
+    fps = make_fake_fingerprints(num_fps, n_features=512, seed=12345, pack=True)
+    member_idxs = rng.permutation(num_fps).astype(np.int64)
+    member_offsets = np.concatenate([[0, 100], np.arange(105, num_fps + 1, 5)])
+    member_offsets = member_offsets.astype(np.int64)
+    centrals = fps[member_idxs[member_offsets[:-1]]]
+    build_index_dir(
+        tmp_path,
+        member_idxs,
+        member_offsets,
+        centrals,
+        fps,
+        search_routing_method="fine-summary-div32",
+        split_large_clusters=False,
+        n_clusters=6,
+    )
+    coarse_idxs = np.load(tmp_path / "global-cluster-idxs.npy")
+    coarse_offsets = np.load(tmp_path / "global-cluster-offsets.npy")
+    unit_offsets = _calc_unit_offsets(
+        member_idxs, member_offsets, coarse_idxs, coarse_offsets
+    )
+    unit_sizes = np.diff(unit_offsets)
+    summary_sizes = np.load(tmp_path / "global-cluster-summary-sizes.npy")
+    summary_offsets = np.load(tmp_path / "global-cluster-summary-offsets.npy")
+    assert len(summary_sizes) == np.sum(-(-unit_sizes // 32))
+    assert summary_sizes.sum() == num_fps
+    np.testing.assert_array_equal(
+        np.add.reduceat(summary_sizes, summary_offsets[:-1]), np.diff(coarse_offsets)
+    )
+
+
+def test_fine_summary_rejects_direct_reassignment(tmp_path: Path) -> None:
+    from bblean.ivf import build_index_dir
+
+    fps = np.zeros((4, 64), dtype=np.uint8)
+    member_idxs = np.arange(4, dtype=np.int64)
+    member_offsets = np.array([0, 2, 4], dtype=np.int64)
+    with pytest.raises(ValueError, match="direct_reassignment"):
+        build_index_dir(
+            tmp_path,
+            member_idxs,
+            member_offsets,
+            fps[[0, 2]],
+            fps,
+            method="kmeans",
+            direct_reassignment=True,
+            search_routing_method="fine-summary-div32",
+        )
