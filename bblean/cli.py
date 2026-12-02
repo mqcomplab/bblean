@@ -18,7 +18,7 @@ from pathlib import Path
 
 from typer import Typer, Argument, Option, Abort, Context, Exit
 
-from bblean._memory import launch_monitor_rss_daemon
+from bblean._memory import launch_monitor_rss_daemon, resolve_mem_metric
 from bblean._timer import Timer
 from bblean._config import DEFAULTS, collect_system_specs_and_dump_config, TSNE_SEED
 from bblean.utils import (
@@ -1309,6 +1309,16 @@ def _run(
             hidden=True,
         ),
     ] = 1.0,
+    monitor_mem_metric: Annotated[
+        str | None,
+        Option(
+            "--monitor-mem-metric",
+            help="Memory metric to monitor: rss|rss-anon+swap|rss-anon+swap+shmem."
+            " Defaults to rss-anon+swap on linux and rss otherwise",
+            rich_help_panel="Advanced",
+            show_default=False,
+        ),
+    ] = None,
     max_fps: Annotated[
         int | None,
         Option(
@@ -1409,6 +1419,7 @@ def _run(
     out_dir.mkdir(exist_ok=True, parents=True)
     _validate_output_dir(out_dir, overwrite)
     ctx.params["out_dir"] = str(out_dir.resolve())
+    ctx.params["monitor_mem_metric"] = resolve_mem_metric(monitor_mem_metric)
 
     console.print_banner()
     console.print()
@@ -1416,7 +1427,11 @@ def _run(
 
     # Optinally start a separate process that tracks RAM usage
     if monitor_rss:
-        launch_monitor_rss_daemon(out_dir / "monitor-rss.csv", monitor_rss_interval_s)
+        launch_monitor_rss_daemon(
+            out_dir / "monitor-rss.csv",
+            monitor_rss_interval_s,
+            metric=ctx.params["monitor_mem_metric"],
+        )
 
     timer = Timer()
     timer.init_timing("total")
@@ -1700,6 +1715,16 @@ def _multiround(
             hidden=True,
         ),
     ] = 1.0,
+    monitor_mem_metric: Annotated[
+        str | None,
+        Option(
+            "--monitor-mem-metric",
+            help="Memory metric to monitor: rss|rss-anon+swap|rss-anon+swap+shmem."
+            " Defaults to rss-anon+swap on linux and rss otherwise",
+            rich_help_panel="Advanced",
+            show_default=False,
+        ),
+    ] = None,
     max_fps: Annotated[
         int | None,
         Option(
@@ -1793,6 +1818,7 @@ def _multiround(
     out_dir.mkdir(exist_ok=True, parents=True)
     _validate_output_dir(out_dir, overwrite)
     ctx.params["out_dir"] = str(out_dir.resolve())
+    ctx.params["monitor_mem_metric"] = resolve_mem_metric(monitor_mem_metric)
 
     console.print_banner()
     console.print()
@@ -1800,7 +1826,11 @@ def _multiround(
 
     # Optinally start a separate process that tracks RAM usage
     if monitor_rss:
-        launch_monitor_rss_daemon(out_dir / "monitor-rss.csv", monitor_rss_interval_s)
+        launch_monitor_rss_daemon(
+            out_dir / "monitor-rss.csv",
+            monitor_rss_interval_s,
+            metric=ctx.params["monitor_mem_metric"],
+        )
 
     timer = Timer()
     timer.init_timing("total")
@@ -2115,6 +2145,8 @@ def _fps_from_smiles(
         else:
             out_dim = fp_size
         shmem_size = smiles_num * out_dim * np.dtype(dtype).itemsize
+        # NOTE: If memory monitoring is added here, rss-anon+swap+shmem would be
+        # incorrect: workers write to the shmem, but it is only counted in main
         fps_shmem = shmem.SharedMemory(create=True, size=shmem_size)
         invalid_mask_shmem = shmem.SharedMemory(create=True, size=smiles_num)
         fps_array_filler = _FingerprintArrayFiller(
@@ -2506,6 +2538,16 @@ def _build_idx(
             hidden=True,
         ),
     ] = 1.0,
+    monitor_mem_metric: Annotated[
+        str | None,
+        Option(
+            "--monitor-mem-metric",
+            help="Memory metric to monitor: rss|rss-anon+swap|rss-anon+swap+shmem."
+            " Defaults to rss-anon+swap on linux and rss otherwise",
+            rich_help_panel="Advanced",
+            show_default=False,
+        ),
+    ] = None,
     timing: Annotated[
         bool,
         Option("--timing/--no-timing", hidden=True),
@@ -2578,7 +2620,9 @@ def _build_idx(
         tmp_idx_dir.mkdir()
         if monitor_rss:
             monitor_process = launch_monitor_rss_daemon(
-                tmp_idx_dir / "monitor-rss.csv", monitor_rss_interval_s
+                tmp_idx_dir / "monitor-rss.csv",
+                monitor_rss_interval_s,
+                metric=monitor_mem_metric,
             )
         if len(fps_files) > 1:
             merged_fps_file = Path(tmp_dir) / "merged-fps.npy"
