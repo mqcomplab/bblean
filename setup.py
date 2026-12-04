@@ -85,7 +85,9 @@ if build_extensions:
             cxx_std=17,
             # Fused multiply-adds round differently from the python tree
             extra_compile_args=extra_compile_args
+            + thread_args
             + ([] if WIN else ["-ffp-contract=off"]),
+            extra_link_args=thread_args,
         ),
         Pybind11Extension(
             ".".join((name, "_cpp_ivf")),

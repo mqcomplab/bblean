@@ -1343,6 +1343,27 @@ def _run(
             help="Copy the input files instead of symlink",
         ),
     ] = False,
+    batch_size: Annotated[
+        int | None,
+        Option(
+            "--batch-size",
+            rich_help_panel="Advanced",
+            help="Cluster with the multithreaded batched algorithm, with this batch"
+            " size, instead of the serial one. The clusters change with the batch"
+            " size (1024 to 4096 is a reasonable starting range). Requires the C++"
+            " extensions and '--set-merge diameter'. Several input files are"
+            " loaded into memory together. Refinement and reclustering are serial",
+        ),
+    ] = None,
+    num_threads: Annotated[
+        int | None,
+        Option(
+            "--threads",
+            rich_help_panel="Advanced",
+            help="Num. threads for --batch-size (default: all available CPUs)."
+            " In a container with a CPU limit, set it to that limit",
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         Option("-v/-V", "--verbose/--no-verbose"),
@@ -1368,7 +1389,7 @@ def _run(
         Option("--n-clusters", hidden=True),
     ] = None,
 ) -> None:
-    r"""Run standard, serial BitBIRCH clustering over `*.npy` fingerprint files"""
+    r"""Run BitBIRCH clustering over `*.npy` fingerprint files"""
     # TODO: Remove code duplication with multiround
     from bblean._console import get_console
     from bblean.fingerprints import _get_fps_file_num
@@ -1376,6 +1397,10 @@ def _run(
     console = get_console(silent=not verbose)
     if variant == "int64" and input_is_packed:
         raise ValueError("Packed inputs are not supported for the int64 variant")
+    if variant != "lean" and (batch_size is not None or num_threads is not None):
+        raise ValueError("--batch-size and --threads require the 'lean' variant")
+    if num_threads is not None and batch_size is None:
+        raise ValueError("--threads requires --batch-size")
     if refine_rounds is None:
         refine_rounds = 1 if refine_num > 0 else 0
     if refine_rounds > 0 and refine_num == 0:
@@ -1444,16 +1469,37 @@ def _run(
             threshold=threshold,
             merge_criterion=merge_criterion,
             tolerance=tolerance,
+            batch_size=batch_size,
+            num_threads=num_threads,
         )
     with console.status("[italic]BitBirching...[/italic]", spinner="dots"):
-        for file in input_files:
-            # Fitting a file uses mmap internally, and releases memory in a smart way
-            tree.fit(
-                file,
-                n_features=n_features,
-                input_is_packed=input_is_packed,
-                max_fps=max_fps,
-            )
+        if batch_size is not None:
+            # A batched fit takes all fingerprints at once
+            if len(input_files) == 1:
+                tree.fit(
+                    input_files[0],
+                    n_features=n_features,
+                    input_is_packed=input_is_packed,
+                    max_fps=max_fps,
+                )
+            else:
+                tree.fit(
+                    np.concatenate(
+                        [np.load(f, mmap_mode="r")[:max_fps] for f in input_files]
+                    ),
+                    n_features=n_features,
+                    input_is_packed=input_is_packed,
+                )
+        else:
+            for file in input_files:
+                # Fitting a file uses mmap internally, and releases memory in a
+                # smart way
+                tree.fit(
+                    file,
+                    n_features=n_features,
+                    input_is_packed=input_is_packed,
+                    max_fps=max_fps,
+                )
     if recluster_rounds != 0 or refine_rounds != 0:
         tree.set_merge(
             refine_merge_criterion,
