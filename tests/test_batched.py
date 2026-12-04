@@ -1,6 +1,11 @@
 import functools
 import hashlib
 import pickle
+import signal
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +15,11 @@ from typer.testing import CliRunner
 import bblean._cpp_tree
 from bblean.bitbirch import BitBirch
 from bblean.cli import app
-from bblean.fingerprints import make_fake_fingerprints, unpack_fingerprints
+from bblean.fingerprints import (
+    make_fake_fingerprints,
+    pack_fingerprints,
+    unpack_fingerprints,
+)
 from bblean.merges import DiameterMerge
 from bblean.similarity import centroid_from_sum
 from bblean.utils import _env_var_is_on
@@ -45,6 +54,8 @@ def _fps(n: int) -> np.ndarray:
 
 
 def _labels_by_first_member(tree: BitBirch, n: int) -> np.ndarray:
+    # Label of each fingerprint, with clusters numbered in the order of their
+    # smallest member, so that the labels do not depend on the order of the clusters
     labels = np.empty(n, dtype=np.int64)
     for c, members in enumerate(tree.get_cluster_mol_ids()):
         labels[members] = c
@@ -52,15 +63,21 @@ def _labels_by_first_member(tree: BitBirch, n: int) -> np.ndarray:
     return np.argsort(np.argsort(first))[inverse].astype(np.int64)
 
 
+# 20000 fingerprints are more than the rows after which the fingerprints of a batch
+# that chose the same subcluster are merged together, so this also checks that those
+# merges do not depend on the number of threads
+@pytest.mark.parametrize("num_threads", [1, 2, 4])
 @pytest.mark.parametrize("params", list(_NVMOLKIT_LABELS_SHA256))
-def test_batched_fit_equals_nvmolkit(params: tuple[float, int, int]) -> None:
+def test_batched_fit_equals_nvmolkit(
+    params: tuple[float, int, int], num_threads: int
+) -> None:
     threshold, branching_factor, batch_size = params
     fps = _fps(20000)
     tree = BitBirch(
         threshold=threshold,
         branching_factor=branching_factor,
         batch_size=batch_size,
-        num_threads=2,
+        num_threads=num_threads,
     ).fit(fps)
     labels = _labels_by_first_member(tree, len(fps))
     assert hashlib.sha256(labels.tobytes()).hexdigest() == (
@@ -91,6 +108,59 @@ def test_batched_fit_leaf_subclusters(n_features: int) -> None:
         )
 
 
+@pytest.mark.parametrize("batch_size", [1, 2, 4])
+def test_batched_fit_tied_split(batch_size: int) -> None:
+    # 4 fingerprints without common bits, so all similarities are 0 and each is its
+    # own cluster. The 4th overflows the only leaf. The expected split, worked out
+    # by hand: the seeds are the first least similar pair, 0 and 1; 2 is as similar
+    # to both, and goes to the first of two halves of the same size; 3 goes to the
+    # smaller half
+    fps = np.zeros((4, 4), dtype=np.uint8)
+    fps[np.arange(4), np.arange(4)] = 255
+    tree = BitBirch(
+        threshold=0.5, branching_factor=3, batch_size=batch_size, num_threads=2
+    ).fit(fps)
+    assert tree.get_cluster_mol_ids(sort=False) == [[0], [2], [1], [3]]
+
+
+@pytest.mark.parametrize("num_threads", [1, 2])
+def test_batched_fit_group_merge(num_threads: int) -> None:
+    # Fingerprints that chose the same subcluster are merged together, or one by
+    # one if the merge test fails for them together. This starts after 16384
+    # fingerprints: here A, then 16383 copies of Z, which shares no bits with the
+    # rest. Then B and C in the same batch. Each has 4 bits in common with A and 8
+    # in total: similarity 0.5, so both choose the cluster of A.
+    # A, B and C together: 2 bits are on in 3 of them, 4 bits in 2 and 4 bits in
+    # 1, which gives 2 * 3 + 4 * 1 = 10 pairs of common bits and 4 * 2 + 4 * 2 =
+    # 16 pairs of mismatched bits. The merge test value is 10 / 26 = 0.385
+    bits = {
+        "A": [0, 1, 2, 3, 4, 5],
+        "B": [0, 1, 2, 3, 6, 7],
+        "C": [0, 1, 4, 5, 8, 9],
+        "Z": [16, 17, 18, 19, 20, 21],
+    }
+    fps = np.zeros((16386, 64), dtype=np.uint8)
+    for row, name in ((0, "A"), (slice(1, 16384), "Z"), (16384, "B"), (16385, "C")):
+        fps[row, bits[name]] = 1
+    fps = pack_fingerprints(fps)
+    zs = list(range(1, 16384))
+
+    def clusters(threshold: float) -> list[list[int]]:
+        tree = BitBirch(
+            threshold=threshold,
+            branching_factor=50,
+            batch_size=4096,
+            num_threads=num_threads,
+        ).fit(fps)
+        return sorted(sorted(c) for c in tree.get_cluster_mol_ids())
+
+    # 0.385 >= 0.38: B and C are merged with A together
+    assert clusters(0.38) == [[0, 16384, 16385], zs]
+    # 0.385 < 0.45: one by one. B is merged (0.5 >= 0.45), then C is tested with A
+    # and B, which is the same test as before: C starts a new cluster
+    assert clusters(0.45) == [[0, 16384], zs, [16385]]
+
+
 def test_batched_fit_inputs(tmp_path: Path) -> None:
     def new_tree() -> BitBirch:
         return BitBirch(
@@ -111,6 +181,20 @@ def test_batched_fit_inputs(tmp_path: Path) -> None:
     assert tree.num_fitted_fps == 1000
     assert (
         tree.get_cluster_mol_ids() == new_tree().fit(fps[:1000]).get_cluster_mol_ids()
+    )
+    # Like serial fits, an empty list of indices fits nothing, and the tree can
+    # still be fitted
+    tree = new_tree().fit(fps, reinsert_indices=[])
+    assert tree.num_fitted_fps == 0
+    assert tree.fit(fps).get_cluster_mol_ids() == expect
+    # Batches and threads beyond the number of fingerprints have no effect
+    tree = BitBirch(
+        threshold=0.3, branching_factor=20, batch_size=2**40, num_threads=10**6
+    ).fit(fps[:200])
+    assert tree.get_cluster_mol_ids() == (
+        BitBirch(threshold=0.3, branching_factor=20, batch_size=200, num_threads=1)
+        .fit(fps[:200])
+        .get_cluster_mol_ids()
     )
 
 
@@ -152,6 +236,21 @@ def test_batched_fit_errors(monkeypatch: pytest.MonkeyPatch) -> None:
         BitBirch(batch_size=0)
     with pytest.raises(ValueError, match="num_threads"):
         BitBirch(batch_size=16, num_threads=0)
+    with pytest.raises(ValueError, match="batch_size"):
+        BitBirch(batch_size=2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="num_threads"):
+        BitBirch(batch_size=16, num_threads="2")  # type: ignore[arg-type]
+    assert BitBirch(batch_size=np.int64(16)).batch_size == 16  # type: ignore[arg-type]
+    # The attributes are checked again by fit
+    tree = BitBirch(batch_size=16)
+    tree.batch_size = 0
+    with pytest.raises(ValueError, match="batch_size"):
+        tree.fit(fps)
+    tree.batch_size = 16
+    tree.num_threads = -1
+    with pytest.raises(ValueError, match="num_threads"):
+        tree.fit(fps)
+    assert not tree.is_init
     with pytest.raises(ValueError, match="'diameter'"):
         BitBirch(batch_size=16, merge_criterion="radius").fit(fps)
     with pytest.raises(ValueError, match="'diameter'"):
@@ -166,6 +265,95 @@ def test_batched_fit_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bblean._cpp_tree, "_cpp_bitbirch", None)
     with pytest.raises(ValueError, match="C\\+\\+ extensions"):
         BitBirch(batch_size=16).fit(fps)
+
+
+def test_batched_fit_releases_gil() -> None:
+    fps = _fps(60000)
+    tree = BitBirch(threshold=0.5, branching_factor=50, batch_size=777, num_threads=1)
+    ticks = 0
+    done = threading.Event()
+
+    def tick() -> None:
+        nonlocal ticks
+        while not done.wait(0.001):
+            ticks += 1
+
+    thread = threading.Thread(target=tick)
+    thread.start()
+    try:
+        before = ticks
+        tree.fit(fps)
+        during = ticks - before
+    finally:
+        done.set()
+        thread.join()
+    # The fit takes hundreds of ms. With the GIL held the other thread would run at
+    # most once or twice
+    assert during >= 10
+
+
+class _Interrupt(Exception):
+    pass
+
+
+@pytest.mark.skipif(
+    not hasattr(signal, "setitimer"), reason="requires signal.setitimer"
+)
+def test_batched_fit_handles_signals() -> None:
+    def handler(signum: int, frame: object) -> None:
+        raise _Interrupt
+
+    fps = _fps(60000)
+    tree = BitBirch(threshold=0.5, branching_factor=50, batch_size=777, num_threads=1)
+    previous = signal.signal(signal.SIGALRM, handler)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.02)
+        start = time.perf_counter()
+        with pytest.raises(_Interrupt):
+            tree.fit(fps)
+        interrupted_after = time.perf_counter() - start
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert not tree.is_init
+    # The interrupted fit leaves nothing behind
+    start = time.perf_counter()
+    ids = tree.fit(fps).get_cluster_mol_ids()
+    assert interrupted_after < time.perf_counter() - start
+    assert sorted(i for c in ids for i in c) == list(range(len(fps)))
+
+
+_THREADS_FAIL_SCRIPT = r"""
+import resource
+from bblean.bitbirch import BitBirch
+from bblean.fingerprints import make_fake_fingerprints
+
+fps = make_fake_fingerprints(3000, n_features=2048, seed=1, pack=True)
+kwargs = dict(threshold=0.3, branching_factor=20, batch_size=128)
+expect = BitBirch(num_threads=2, **kwargs).fit(fps).get_cluster_mol_ids()
+with open("/proc/self/statm") as f:
+    size = int(f.read().split()[0]) * resource.getpagesize()
+# Not enough address space for the stacks of 3000 threads
+resource.setrlimit(resource.RLIMIT_AS, (size + 64 * 2**20, resource.RLIM_INFINITY))
+tree = BitBirch(num_threads=3000, **kwargs)
+try:
+    tree.fit(fps)
+except Exception as e:
+    print("raised", type(e).__name__)
+assert not tree.is_init
+tree.num_threads = 2
+assert tree.fit(fps).get_cluster_mol_ids() == expect
+print("fitted")
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc and RLIMIT_AS")
+def test_batched_fit_raises_if_threads_cant_start() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", _THREADS_FAIL_SCRIPT], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split("\n")[:2] == ["raised RuntimeError", "fitted"]
 
 
 def test_batched_cli(tmp_path: Path) -> None:

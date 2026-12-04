@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -162,7 +163,8 @@ using LinearSum =
     std::variant<std::monostate, std::vector<uint8_t>, std::vector<uint16_t>,
                  std::vector<uint32_t>, std::vector<uint64_t>>;
 
-// f(values) with the values of a stored linear sum (nothing for monostate)
+// Calls f with a pointer to the values of a linear sum, unless it has none
+// (monostate)
 template <typename L, typename F>
 void with_stored_linear_sum(L& linear_sum, F&& f) {
     std::visit(
@@ -273,6 +275,11 @@ void check_id_space(size_t count) {
 class BatchedFit;
 
 class Tree {
+    // BatchedFit builds the nodes and subclusters of an empty tree directly.
+    // While it runs: nodes_ and subclusters_ only move in its serial phases,
+    // each of its threads only changes the subclusters and centroid rows it
+    // owns, and the scratch members below are not used. Its finish() sets the
+    // root, the leaf chain and the molecule index chains.
     friend class BatchedFit;
 
    public:
@@ -550,13 +557,14 @@ class Tree {
                static_cast<size_t>(idx) * w64_;
     }
 
-    void set_centroid_row(int32_t node_id, int idx, const uint64_t* c,
+    // c: w64_ words, at any alignment
+    void set_centroid_row(int32_t node_id, int idx, const void* c,
                           uint32_t pop) {
         std::memcpy(centroid_row(node_id, idx), c, sizeof(uint64_t) * w64_);
         nodes_[node_id].centroid_popcounts[idx] = pop;
     }
 
-    void append_subcluster(int32_t node_id, int32_t e, const uint64_t* c,
+    void append_subcluster(int32_t node_id, int32_t e, const void* c,
                            uint32_t pop) {
         Node& node = nodes_[node_id];
         const int idx = static_cast<int>(node.subclusters.size());
@@ -1120,23 +1128,30 @@ void cpu_relax() {
 // joined it, so a descheduled idle thread never holds up a phase; idle threads
 // yield the CPU after spinning for a while. This is how OpenMP runtimes wait
 // under OMP_WAIT_POLICY=active, but the threads exist only for one fit.
+//
+// parallel_for stores its loop body in job_, which refers to local variables
+// of that call, then opens a phase and wakes the workers. A worker runs job_
+// only if it finds the phase open after adding itself to active_, and
+// parallel_for returns only after closing the phase and seeing active_ at 0.
+// So job_ is set before any worker reads it, and the variables it refers to
+// outlive every worker that runs it.
 class SpinPool {
    public:
     explicit SpinPool(int num_threads)
         : num_threads_(std::max(1, num_threads)) {
-        for (int id = 1; id < num_threads_; ++id) {
-            workers_.emplace_back([this, id] { work(id); });
+        try {
+            for (int id = 1; id < num_threads_; ++id) {
+                workers_.emplace_back([this, id] { work(id); });
+            }
+        } catch (...) {
+            // A thread could not be created: stop the ones that were
+            stop_and_join();
+            throw;
         }
     }
     SpinPool(const SpinPool&) = delete;
     SpinPool& operator=(const SpinPool&) = delete;
-    ~SpinPool() {
-        stop_.store(true);
-        generation_.fetch_add(1);
-        for (auto& w : workers_) {
-            w.join();
-        }
-    }
+    ~SpinPool() { stop_and_join(); }
     int num_threads() const { return num_threads_; }
 
     // f(index, thread) for index in [0, count), handed out in chunks
@@ -1157,14 +1172,14 @@ class SpinPool {
         auto body = [&](int thread) {
             try {
                 for (;;) {
-                    const int64_t first =
+                    const int64_t begin =
                         next.fetch_add(chunk, std::memory_order_relaxed);
-                    if (first >= count ||
+                    if (begin >= count ||
                         failed.load(std::memory_order_relaxed)) {
                         break;
                     }
-                    const int64_t last = std::min(count, first + chunk);
-                    for (int64_t i = first; i < last; ++i) {
+                    const int64_t end = std::min(count, begin + chunk);
+                    for (int64_t i = begin; i < end; ++i) {
                         f(i, thread);
                     }
                 }
@@ -1188,6 +1203,14 @@ class SpinPool {
     }
 
    private:
+    void stop_and_join() {
+        stop_.store(true);
+        generation_.fetch_add(1);
+        for (auto& w : workers_) {
+            w.join();
+        }
+    }
+
     void work(int id) {
         uint64_t seen = 0;
         for (;;) {
@@ -1195,7 +1218,7 @@ class SpinPool {
             for (int spins = 0;
                  (g = generation_.load(std::memory_order_acquire)) == seen;
                  ++spins) {
-                if (spins < 20000) {
+                if (spins < kSpinsBeforeYield) {
                     cpu_relax();
                 } else {
                     std::this_thread::yield();
@@ -1213,6 +1236,9 @@ class SpinPool {
         }
     }
 
+    // An idle worker spins this many times before it starts to yield the CPU
+    static constexpr int kSpinsBeforeYield = 20000;
+
     int num_threads_;
     std::vector<std::thread> workers_;
     std::function<void(int)> job_;
@@ -1222,10 +1248,23 @@ class SpinPool {
     std::atomic<bool> stop_{false};
 };
 
-// Rows before this many are fitted without group proposals
+// The first kWarmupRows rows are fitted one by one: several rows of a batch
+// are not merged into a subcluster together, as in
+// nvmolkit.clustering.bitbirch. Changing the value changes the clusters.
 constexpr int kWarmupRows = 16384;
-// Words per task when summing linear sums in parallel
+// How much work a thread takes at a time. Small chunks spread uneven work
+// better, large chunks mean fewer trips to the shared counter.
+// Rows, when counting their bits or copying them
+constexpr int kScanChunkRows = 4096;
+// Rows, when routing them to leaves
+constexpr int kRouteChunkRows = 4;
+// Positions of overflowing leaves (least_similar_after)
+constexpr int kSeedChunkPositions = 2;
+// Words of a linear sum
 constexpr int kSumChunkWords = 4;
+// A summary with at least this many new rows below it is refreshed in chunks
+// of kSumChunkWords words, one task per chunk, instead of as one task
+constexpr int kChunkedRefreshRows = 64;
 
 // Similarity of batched fits as an exact fraction: Tanimoto, but 1 for two
 // empty fingerprints. Fractions are compared by cross multiplication, which
@@ -1250,44 +1289,68 @@ bool operator==(Similarity a, Similarity b) {
     return a.num * b.den == b.num * a.den;
 }
 
-// Below and above every similarity
+// No similarity is below kMinSimilarity, and all are below kMaxSimilarity
 constexpr Similarity kMinSimilarity{0, 1};
 constexpr Similarity kMaxSimilarity{2, 1};
 
 // Batched, multithreaded fit into an empty Tree. A different algorithm from
-// serial insertion: the rows of a batch are routed against a snapshot of the
-// tree and merged in rounds, leaves are split by their exact least similar
-// pair, and the merge test is common >= threshold * (common + mismatches) (the
-// 'diameter' criterion, which is not always the same as isim() >= threshold).
+// serial insertion:
+//   - the rows of a batch are routed against the tree as it was at the start
+//     of a round, and the batch takes as many rounds as it needs
+//   - rows of a batch that chose the same subcluster can be merged into it
+//     together
+//   - nodes are split by their exact least similar pair of subclusters
+//   - the merge test is common >= threshold * (common + mismatches)
+//     (passes_diameter_test). This is the 'diameter' criterion, but not
+//     always the same as the isim() >= threshold of serial insertion
+//   - two empty fingerprints have similarity 1 (0 in serial insertion)
 // It gives the same clusters as nvmolkit.clustering.bitbirch for the same
 // input order, threshold, branching factor and batch size, for any number of
-// threads.
+// threads. Like the serial tree it keeps the sums of a subcluster in 64 bits,
+// which can overflow from about 10^8 fingerprints in one subcluster (inner
+// summaries of very large fits): the equality with nvmolkit was not checked
+// at that scale.
 //
-// Each round of a batch has these phases, separated by barriers:
-//   route: descend the inner nodes (per row, read-only snapshot)
-//   leaves (per routed leaf): group proposals against the snapshot -> group
-//     merges per proposed subcluster (only after the first kWarmupRows rows)
-//     -> remaining rows in batch order, stopping when the leaf overflows
-//   refresh: add the rows accepted this round to the summaries above them,
-//     level by level (per changed node)
-//   split seeds: per overflowing leaf (rows of the pair triangle in parallel)
-//   split: serial, by ascending leaf node id, with inner node split cascades
-//   summaries of the split nodes (per node, chunks of bits in parallel)
-// Ties: closest subcluster is the first maximum in node order, split seeds the
-// first minimum in (i, j) pair order.
+// Words used below: a row is an input fingerprint, and it is placed once it
+// is in a subcluster of a leaf. pos is the position of a subcluster in its
+// node. The summary of a node is the subcluster of its parent that holds the
+// sums of the node.
+//
+// A round (run_round) places as many of the unplaced rows of the batch as it
+// can. Its steps run one after the other, and each one is a parallel loop
+// unless it says serial:
+//   1. Route each unplaced row down the inner nodes to a leaf. The tree is
+//      only read.
+//   2. Per leaf with routed rows (fit_leaf): after the first kWarmupRows
+//      rows, test every row against its closest subcluster of the leaf, then
+//      merge the rows that chose the same subcluster as a group
+//      (merge_group). Then place the other rows one by one in batch order,
+//      until the leaf overflows. Rows left over wait for the next round.
+//   3. Add the rows placed this round to the summaries above them, level by
+//      level (refresh_summaries): one task per changed node, or one task per
+//      range of words for a node with many rows.
+//   4. Find the least similar pair (the seeds) and the two halves of every
+//      overflowing leaf (find_leaf_splits).
+//   5. Serial: split the overflowing leaves by ascending node id, and the
+//      inner nodes that overflow in turn (split_leaves). The summaries of
+//      the split nodes are recomputed in parallel (summarize).
+// Ties: the closest subcluster is the first maximum in node order, the least
+// similar pair the first minimum in (i, j) order.
 //
 // Threads only change the subclusters and the centroid rows of the leaf or
-// summary they own. Before each phase, the serial code makes room for the
-// subclusters the phase can create, which then only take ids from a counter,
-// so the subclusters of the tree never move while threads use them.
+// summary they own (for a summary refreshed by several tasks, the bits of
+// their range of words). Before each parallel loop, the serial code makes
+// room for the subclusters the loop can create, which then only take ids from
+// a counter, so the subclusters of the tree never move while threads use them.
 class BatchedFit {
    public:
-    // fps: rows of whole 64 bit words (tree.row_bytes() each)
-    BatchedFit(Tree& tree, const uint8_t* fps, int n, double threshold,
+    // fps: num_rows packed rows of tree.n_bytes() bytes each
+    BatchedFit(Tree& tree, const uint8_t* fps, int num_rows, double threshold,
                int branching_factor, int batch_size, SpinPool& pool)
         : tree_(tree),
           fps_(fps),
-          n_(n),
+          num_rows_(num_rows),
+          input_row_bytes_(static_cast<size_t>(tree.n_bytes())),
           row_bytes_(tree.row_bytes()),
           w64_(tree.w64_),
           n_bits_(tree.n_bits_),
@@ -1295,56 +1358,67 @@ class BatchedFit {
           branching_factor_(branching_factor),
           batch_size_(batch_size),
           pool_(pool) {
-        fp_popcounts_.resize(n);
-        pool_.parallel_for(n, 4096, [&](int64_t i, int) {
-            fp_popcounts_[i] = popcount(fp(static_cast<int>(i)), row_bytes_);
+        fp_popcounts_.resize(num_rows);
+        pool_.parallel_for(num_rows, kScanChunkRows, [&](int64_t i, int) {
+            fp_popcounts_[i] =
+                popcount(fps_ + static_cast<size_t>(i) * input_row_bytes_,
+                         input_row_bytes_);
         });
-        row_subcluster_.assign(n, -1);
-        const int T = pool_.num_threads();
-        delta_.assign(T, std::vector<uint32_t>(n_bits_, 0));
-        touched_.assign(T, {});
-        proposals_.assign(T, {});
-        fp_words_.assign(T, std::vector<uint64_t>(w64_, 0));
+        row_subcluster_.assign(num_rows, -1);
+        thread_scratch_.resize(pool_.num_threads());
+        for (ThreadScratch& scratch : thread_scratch_) {
+            scratch.counts.count.assign(n_bits_, 0);
+        }
         zero_row_.assign(w64_, 0);
         root_ = new_node(true, -1, -1);
     }
 
-    void run() {
-        const int batch_cap = std::min(batch_size_, n_);
-        row_leaf_.resize(batch_cap);
-        for (int begin = 0; begin < n_;) {
-            const bool groups = begin >= kWarmupRows;
-            const int boundary =
-                begin < kWarmupRows ? std::min(kWarmupRows, n_) : n_;
-            const int count = std::min(batch_cap, boundary - begin);
-            int pending = count;
-            while (pending > 0) {
-                round(begin, count, groups);
-                int p = 0;
+    // after_round() is called on the calling thread after every round
+    template <typename AfterRound>
+    void run(AfterRound&& after_round) {
+        const int max_batch = std::min(batch_size_, num_rows_);
+        round_.row_leaf.resize(max_batch);
+        if (input_row_bytes_ != row_bytes_) {
+            padded_batch_.assign(static_cast<size_t>(max_batch) * row_bytes_,
+                                 0);
+        }
+        for (int begin = 0; begin < num_rows_;) {
+            // The warm-up rows and the rest are never in the same batch
+            const bool merge_groups = begin >= kWarmupRows;
+            const int limit =
+                merge_groups ? num_rows_ : std::min(kWarmupRows, num_rows_);
+            const int count = std::min(max_batch, limit - begin);
+            load_batch(begin, count);
+            int unplaced = count;
+            while (unplaced > 0) {
+                run_round(begin, count, merge_groups);
+                after_round();
+                int still_unplaced = 0;
                 for (int i = begin; i < begin + count; ++i) {
-                    p += row_subcluster_[i] < 0;
+                    still_unplaced += row_subcluster_[i] < 0;
                 }
-                if (p >= pending) {
+                if (still_unplaced >= unplaced) {
                     throw std::runtime_error(
                         "batched BitBirch fit failed to make progress");
                 }
-                pending = p;
+                unplaced = still_unplaced;
             }
             begin += count;
         }
     }
 
-    // Root, leaf chain (depth first order) and molecule indices (ids[row], or
-    // start + row if ids is null; in row order within each subcluster)
+    // Set the root, the leaf chain (depth first order) and the molecule
+    // indices of the tree (ids[row], or start + row if ids is null; in row
+    // order within each subcluster)
     void finish(const int64_t* ids, int64_t start) {
         std::vector<int32_t> leaves;
         std::vector<int32_t> stack{root_};
         while (!stack.empty()) {
-            const int32_t nd = stack.back();
+            const int32_t node_id = stack.back();
             stack.pop_back();
-            const Node& node = tree_.nodes_[nd];
+            const Node& node = tree_.nodes_[node_id];
             if (node.is_leaf) {
-                leaves.push_back(nd);
+                leaves.push_back(node_id);
                 continue;
             }
             for (size_t i = node.subclusters.size(); i-- > 0;) {
@@ -1356,9 +1430,9 @@ class BatchedFit {
             leaf.prev_leaf = i == 0 ? -1 : leaves[i - 1];
             leaf.next_leaf = i + 1 == leaves.size() ? -1 : leaves[i + 1];
         }
-        tree_.mol_indices_.resize(n_);
-        tree_.mol_indices_next_.resize(n_);
-        for (int i = n_ - 1; i >= 0; --i) {
+        tree_.mol_indices_.resize(num_rows_);
+        tree_.mol_indices_next_.resize(num_rows_);
+        for (int i = num_rows_ - 1; i >= 0; --i) {
             tree_.mol_indices_[i] = ids ? ids[i] : start + i;
             Subcluster& subcluster = tree_.subclusters_[row_subcluster_[i]];
             tree_.mol_indices_next_[i] = subcluster.mol_indices_head;
@@ -1374,32 +1448,132 @@ class BatchedFit {
     }
 
    private:
+    // A routed row and its leaf
+    struct LeafRow {
+        int32_t leaf;
+        int row;
+    };
+    // The rows of one leaf: leaf_rows[begin:end]
+    struct LeafRowRange {
+        int begin, end;
+    };
+    // A row that passes the merge test with the subcluster at position pos of
+    // its leaf; ordered by pos, then row
+    struct Proposal {
+        int pos, row;
+        bool operator<(const Proposal& other) const {
+            return pos != other.pos ? pos < other.pos : row < other.row;
+        }
+    };
+    // One call of least_similar_after: position pos of
+    // overflowing_leaves[split]
+    struct SeedTask {
+        int split, pos;
+    };
+    // Refresh of words [w0, w1) of the summary of a node. whole: all the
+    // words, as the only task of that summary
+    struct SummaryTask {
+        int32_t node_id;
+        int w0, w1;
+        bool whole;
+    };
+    // Counts per bit over some rows
+    struct BitCounts {
+        std::vector<uint32_t> count;  // all zero between uses
+        std::vector<int> touched;     // the bits with a nonzero count
+        void clear() {
+            for (const int p : touched) {
+                count[p] = 0;
+            }
+            touched.clear();
+        }
+    };
+
+    // What the fit keeps for each node of the tree. The members after
+    // parent_pos are only set during a round, for nodes with routed rows
+    // below them, and refresh_summaries clears them again
+    struct NodeInfo {
+        int32_t parent;    // -1: the root
+        int parent_pos;    // position of the summary of the node in its parent
+        int num_rows = 0;  // rows routed to the node or below it
+        int leaf_row_range = -1;  // leaves: index in leaf_row_ranges
+        int placed_slot = -1;     // index in placed_rows
+    };
+    // Scratch of one thread
+    struct ThreadScratch {
+        BitCounts counts;
+        std::vector<Proposal> proposals;
+    };
+    // Scratch of a round: the routed rows grouped by leaf (group_by_leaf) and
+    // the refresh of the summaries above them
+    struct RoundScratch {
+        std::vector<int32_t> row_leaf;  // leaf each batch row is routed to
+        std::vector<int32_t> routed_leaves;
+        std::vector<LeafRow> leaf_rows;
+        std::vector<LeafRowRange> leaf_row_ranges;
+        std::vector<std::vector<int32_t>> levels;   // changed nodes per level
+        std::vector<std::vector<int>> placed_rows;  // per changed node
+        std::vector<int32_t> chunked_nodes;
+        std::vector<SummaryTask> summary_tasks;
+        std::vector<std::pair<uint64_t, uint64_t>> summary_task_sums;
+    };
+    // Scratch of the splits of a round
+    struct SplitScratch {
+        std::vector<int32_t> overflowing_leaves;
+        std::vector<SeedTask> seed_tasks;
+        std::vector<int> seed_task_offset;  // first seed task of each split
+        std::vector<std::pair<Similarity, int>> seed_task_best;
+        std::vector<std::vector<int>> halves1, halves2;
+        std::vector<std::vector<uint64_t>> dense_sums;  // of linear sums
+    };
+
+    // Row of the current batch, as whole 64 bit words
     const uint8_t* fp(int row) const {
-        return fps_ + static_cast<size_t>(row) * row_bytes_;
+        return batch_fps_ +
+               static_cast<size_t>(row - batch_begin_) * row_bytes_;
     }
-    Node& node(int32_t nd) { return tree_.nodes_[nd]; }
-    int size(int32_t nd) const {
-        return static_cast<int>(tree_.nodes_[nd].subclusters.size());
+    Node& node_at(int32_t node_id) { return tree_.nodes_[node_id]; }
+    int size(int32_t node_id) const {
+        return static_cast<int>(tree_.nodes_[node_id].subclusters.size());
     }
-    Subcluster& subcluster_at(int32_t nd, int pos) {
-        return tree_.subclusters_[tree_.nodes_[nd].subclusters[pos]];
+    Subcluster& subcluster_at(int32_t node_id, int pos) {
+        return tree_.subclusters_[tree_.nodes_[node_id].subclusters[pos]];
     }
-    uint64_t* centroid_row(int32_t nd, int pos) {
-        return tree_.centroid_row(nd, pos);
+    // The summary of a node in its parent
+    Subcluster& summary_of(int32_t node_id) {
+        return subcluster_at(node_info_[node_id].parent,
+                             node_info_[node_id].parent_pos);
     }
-    uint32_t& centroid_popcount(int32_t nd, int pos) {
-        return tree_.nodes_[nd].centroid_popcounts[pos];
+    uint64_t* centroid_row(int32_t node_id, int pos) {
+        return tree_.centroid_row(node_id, pos);
+    }
+    uint32_t& centroid_popcount(int32_t node_id, int pos) {
+        return tree_.nodes_[node_id].centroid_popcounts[pos];
+    }
+
+    // Make the rows of a batch readable as whole 64 bit words (fp): the
+    // input rows, or zero padded copies of them if they are not whole words
+    void load_batch(int begin, int count) {
+        const uint8_t* rows =
+            fps_ + static_cast<size_t>(begin) * input_row_bytes_;
+        batch_begin_ = begin;
+        batch_fps_ = rows;
+        if (input_row_bytes_ == row_bytes_) {
+            return;
+        }
+        // The padding after each row was zeroed in run() and is never written
+        batch_fps_ = padded_batch_.data();
+        pool_.parallel_for(count, kScanChunkRows, [&](int64_t i, int) {
+            std::memcpy(padded_batch_.data() + i * row_bytes_,
+                        rows + i * input_row_bytes_, input_row_bytes_);
+        });
     }
 
     // Serial phases only (nodes_ may move)
     int32_t new_node(bool leaf, int32_t parent, int parent_pos) {
-        const int32_t nd = tree_.new_node(branching_factor_, leaf);
-        node_parent_.push_back(parent);
-        node_parent_pos_.push_back(parent_pos);
-        delta_slot_.push_back(-1);
-        leaf_row_range_.push_back(-1);
-        dirty_.push_back(0);
-        return nd;
+        const int32_t node_id = tree_.new_node(branching_factor_, leaf);
+        node_info_.push_back({parent, parent_pos});
+        return node_id;
     }
 
     // Serial: room for count more subclusters
@@ -1419,9 +1593,12 @@ class BatchedFit {
         return e;
     }
 
-    // The merge test from the sums of the merged subcluster
-    bool check_merge(uint64_t sum_kq, uint64_t sum_kqsq,
-                     uint64_t n_samples) const {
+    // The merge test for a subcluster with these sums:
+    // common >= threshold * (common + mismatches). Over all bits and all
+    // pairs of its fingerprints, common counts the pairs where both have the
+    // bit, and mismatches those where only one has it.
+    bool passes_diameter_test(uint64_t sum_kq, uint64_t sum_kqsq,
+                              uint64_t n_samples) const {
         if (n_samples <= 1) {
             return threshold_ <= 1.0;
         }
@@ -1433,13 +1610,13 @@ class BatchedFit {
                    : threshold_ <= 1.0;
     }
 
-    // sum of the linear sum of the subcluster over the set bits of row
-    uint64_t linear_sum_dot(int32_t nd, int pos, int row) {
-        const Subcluster& subcluster = subcluster_at(nd, pos);
+    // Sum of the linear sum of the subcluster over the set bits of row
+    uint64_t linear_sum_dot(int32_t node_id, int pos, int row) {
+        const Subcluster& subcluster = subcluster_at(node_id, pos);
         if (std::holds_alternative<std::monostate>(subcluster.linear_sum)) {
             uint32_t intersection = 0;
             for_each_intersection_count(
-                bytes(centroid_row(nd, pos)), 1, row_bytes_, fp(row),
+                bytes(centroid_row(node_id, pos)), 1, row_bytes_, fp(row),
                 [&](size_t, uint32_t count) { intersection = count; });
             return subcluster.n_samples * intersection;
         }
@@ -1450,88 +1627,133 @@ class BatchedFit {
         return dot;
     }
 
-    bool check_merge_row(int32_t nd, int pos, int row) {
-        const Subcluster& subcluster = subcluster_at(nd, pos);
+    bool row_passes_diameter_test(int32_t node_id, int pos, int row) {
+        const Subcluster& subcluster = subcluster_at(node_id, pos);
         const uint64_t pop = fp_popcounts_[row];
-        return check_merge(
+        return passes_diameter_test(
             subcluster.sum_kq + pop,
-            subcluster.sum_kqsq + 2 * linear_sum_dot(nd, pos, row) + pop,
+            subcluster.sum_kqsq + 2 * linear_sum_dot(node_id, pos, row) + pop,
             subcluster.n_samples + 1);
     }
 
-    // Centroid after n_samples grew and only the sums of the bits visited by
-    // for_touched grew. The majority threshold never decreases, so an
-    // untouched bit that was clear stays clear: only set bits and touched bits
-    // need checking.
-    template <typename ForTouched>
-    void update_centroid(int32_t nd, int pos, ForTouched&& for_touched) {
-        Subcluster& subcluster = subcluster_at(nd, pos);
-        const auto n = static_cast<int64_t>(subcluster.n_samples);
-        uint64_t* c = centroid_row(nd, pos);
+    // Update words [w0, w1) of the centroid of a subcluster after
+    // fingerprints were added to it. for_changed(visit) must call visit(p)
+    // for every bit p of those words whose sum grew. A bit is set if at
+    // least half of the fingerprints have it. That number only grows, so a
+    // clear bit whose sum did not grow stays clear: only the set bits and the
+    // visited bits are checked. The caller updates the popcount afterwards
+    // (update_centroid_popcount).
+    template <typename ForChanged>
+    void recheck_centroid_bits(int32_t node_id, int pos, int w0, int w1,
+                               ForChanged&& for_changed) {
+        const Subcluster& subcluster = subcluster_at(node_id, pos);
+        const uint64_t majority =
+            subcluster.n_samples / 2 + subcluster.n_samples % 2;
+        uint64_t* c = centroid_row(node_id, pos);
         with_stored_linear_sum(subcluster.linear_sum, [&](const auto* ls) {
-            for (int k = 0; k < w64_; ++k) {
+            for (int k = w0; k < w1; ++k) {
                 uint64_t keep = c[k];
                 for (uint64_t w = c[k]; w; w &= w - 1) {
                     const int b = count_trailing_zeros(w);
-                    if (centroid_value(ls[k * 64 + b], n) == 0) {
+                    if (ls[k * 64 + b] < majority) {
                         keep &= ~(uint64_t{1} << b);
                     }
                 }
                 c[k] = keep;
             }
-            for_touched([&](int p) {
-                const uint64_t bit = uint64_t{1} << (p & 63);
-                if (centroid_value(ls[p], n) != 0) {
-                    c[p >> 6] |= bit;
-                } else {
-                    c[p >> 6] &= ~bit;
+            for_changed([&](int p) {
+                if (ls[p] >= majority) {
+                    c[p >> 6] |= uint64_t{1} << (p & 63);
                 }
             });
         });
-        centroid_popcount(nd, pos) = popcount(bytes(c), row_bytes_);
     }
 
-    void add_fingerprint(int32_t nd, int pos, int row) {
-        Subcluster& subcluster = subcluster_at(nd, pos);
-        const uint64_t n = subcluster.n_samples + 1;
-        tree_.widen_linear_sum(subcluster, centroid_row(nd, pos), n);
+    // As recheck_centroid_bits, for a list of changed bits
+    void recheck_listed_centroid_bits(int32_t node_id, int pos, int w0, int w1,
+                                      const std::vector<int>& changed) {
+        recheck_centroid_bits(node_id, pos, w0, w1, [&](auto&& visit) {
+            for (const int p : changed) {
+                visit(p);
+            }
+        });
+    }
+
+    void update_centroid_popcount(int32_t node_id, int pos) {
+        centroid_popcount(node_id, pos) =
+            popcount(bytes(centroid_row(node_id, pos)), row_bytes_);
+    }
+
+    // Add the set bits in words [w0, w1) of row to counts
+    void count_row_bits(int row, int w0, int w1, BitCounts& counts) {
+        for_each_set_bit(fp(row) + 8 * static_cast<size_t>(w0),
+                         8 * static_cast<size_t>(w1 - w0), [&](int p) {
+                             const int bit = 64 * w0 + p;
+                             if (counts.count[bit]++ == 0) {
+                                 counts.touched.push_back(bit);
+                             }
+                         });
+    }
+
+    // Add counts to the linear sum of a subcluster. Its storage must have
+    // been widened for its new number of fingerprints (widen_linear_sum),
+    // which no sum can exceed. Returns what this adds to sum_kq and sum_kqsq.
+    std::pair<uint64_t, uint64_t> add_counts(Subcluster& subcluster,
+                                             const BitCounts& counts) {
+        uint64_t add_kq = 0, add_kqsq = 0;
+        with_stored_linear_sum(subcluster.linear_sum, [&](auto* ls) {
+            using V = std::remove_reference_t<decltype(*ls)>;
+            for (const int p : counts.touched) {
+                const uint64_t count = counts.count[p], sum = ls[p];
+                add_kq += count;
+                add_kqsq += 2 * sum * count + count * count;
+                ls[p] = static_cast<V>(sum + count);
+            }
+        });
+        return {add_kq, add_kqsq};
+    }
+
+    void add_fingerprint(int32_t node_id, int pos, int row) {
+        Subcluster& subcluster = subcluster_at(node_id, pos);
+        const uint64_t n_samples = subcluster.n_samples + 1;
+        tree_.widen_linear_sum(subcluster, centroid_row(node_id, pos),
+                               n_samples);
         uint64_t dot = 0;
         with_stored_linear_sum(subcluster.linear_sum, [&](auto* ls) {
             for_each_set_bit(fp(row), row_bytes_,
                              [&](int p) { dot += ls[p]++; });
         });
         const uint64_t pop = fp_popcounts_[row];
-        subcluster.n_samples = n;
+        subcluster.n_samples = n_samples;
         subcluster.sum_kq += pop;
         subcluster.sum_kqsq += 2 * dot + pop;
-        update_centroid(nd, pos, [&](auto&& visit) {
+        recheck_centroid_bits(node_id, pos, 0, w64_, [&](auto&& visit) {
             for_each_set_bit(fp(row), row_bytes_, visit);
         });
-        row_subcluster_[row] = node(nd).subclusters[pos];
+        update_centroid_popcount(node_id, pos);
+        row_subcluster_[row] = node_at(node_id).subclusters[pos];
     }
 
-    void append_new_leaf_subcluster(int32_t leaf, int row, int thread) {
+    void append_new_leaf_subcluster(int32_t leaf, int row) {
         const int32_t e = new_subcluster();
         Subcluster& subcluster = tree_.subclusters_[e];
         subcluster.n_samples = 1;
         subcluster.sum_kq = subcluster.sum_kqsq = fp_popcounts_[row];
-        uint64_t* words = fp_words_[thread].data();
-        std::memcpy(words, fp(row), row_bytes_);
-        tree_.append_subcluster(leaf, e, words, fp_popcounts_[row]);
+        tree_.append_subcluster(leaf, e, fp(row), fp_popcounts_[row]);
         row_subcluster_[row] = e;
     }
 
     // Position of the closest subcluster (first maximum in node order)
-    int closest_pos(int32_t nd, int row) {
-        const Node& n = node(nd);
+    int closest_pos(int32_t node_id, int row) {
+        const Node& node = tree_.nodes_[node_id];
         const uint32_t row_pop = fp_popcounts_[row];
         int best = -1;
         Similarity best_sim = kMinSimilarity;
         for_each_intersection_count(
-            bytes(n.centroids.data()), n.subclusters.size(), row_bytes_,
+            bytes(node.centroids.data()), node.subclusters.size(), row_bytes_,
             fp(row), [&](size_t i, uint32_t intersection) {
-                const Similarity sim =
-                    batched_sim(intersection, n.centroid_popcounts[i], row_pop);
+                const Similarity sim = batched_sim(
+                    intersection, node.centroid_popcounts[i], row_pop);
                 if (best < 0 || sim > best_sim) {
                     best_sim = sim;
                     best = static_cast<int>(i);
@@ -1540,30 +1762,30 @@ class BatchedFit {
         return best;
     }
 
-    // Set the summary subclusters of the nodes (in their parents) to the sums
-    // of the subclusters of the nodes; the work is split in word chunks
+    // Set the summaries of the nodes to the sums of their subclusters, one
+    // task per range of words of each node
     void summarize(const std::vector<int32_t>& nodes) {
         if (nodes.empty()) {
             return;
         }
-        if (dense_.size() < nodes.size()) {
-            dense_.resize(nodes.size(), std::vector<uint64_t>(n_bits_));
+        std::vector<std::vector<uint64_t>>& dense_sums = splits_.dense_sums;
+        if (dense_sums.size() < nodes.size()) {
+            dense_sums.resize(nodes.size(), std::vector<uint64_t>(n_bits_));
         }
-        const int chunks =
-            static_cast<int>((w64_ + kSumChunkWords - 1) / kSumChunkWords);
+        const int chunks = num_word_chunks();
         pool_.parallel_for(
             static_cast<int64_t>(nodes.size()) * chunks, 1,
             [&](int64_t task, int) {
-                const int32_t nd = nodes[task / chunks];
-                std::vector<uint64_t>& dense = dense_[task / chunks];
+                const int32_t node_id = nodes[task / chunks];
+                std::vector<uint64_t>& dense = dense_sums[task / chunks];
                 const int w0 = static_cast<int>(task % chunks) * kSumChunkWords;
                 const int w1 = std::min(w64_, w0 + kSumChunkWords);
                 std::fill(dense.begin() + w0 * 64, dense.begin() + w1 * 64, 0);
-                for (int pos = 0; pos < size(nd); ++pos) {
-                    const Subcluster& child = subcluster_at(nd, pos);
+                for (int pos = 0; pos < size(node_id); ++pos) {
+                    const Subcluster& child = subcluster_at(node_id, pos);
                     if (std::holds_alternative<std::monostate>(
                             child.linear_sum)) {
-                        const uint64_t* c = centroid_row(nd, pos);
+                        const uint64_t* c = centroid_row(node_id, pos);
                         for_each_set_bit(
                             bytes(c + w0), 8 * static_cast<size_t>(w1 - w0),
                             [&](int p) {
@@ -1581,33 +1803,40 @@ class BatchedFit {
             });
         pool_.parallel_for(
             static_cast<int64_t>(nodes.size()), 1, [&](int64_t k, int) {
-                const int32_t nd = nodes[k];
-                const int32_t parent = node_parent_[nd];
-                const int pos = node_parent_pos_[nd];
+                const int32_t node_id = nodes[k];
+                const int32_t parent = node_info_[node_id].parent;
+                const int pos = node_info_[node_id].parent_pos;
                 Subcluster& target = subcluster_at(parent, pos);
-                uint64_t n = 0;
-                for (int i = 0; i < size(nd); ++i) {
-                    n += subcluster_at(nd, i).n_samples;
+                uint64_t n_samples = 0;
+                for (int i = 0; i < size(node_id); ++i) {
+                    n_samples += subcluster_at(node_id, i).n_samples;
                 }
-                const uint64_t* dense = dense_[k].data();
-                target.n_samples = n;
-                tree_.store_linear_sum(target, dense, n);
-                tree_.centroid_and_sums(dense, n, centroid_row(parent, pos),
+                const uint64_t* dense = dense_sums[k].data();
+                target.n_samples = n_samples;
+                tree_.store_linear_sum(target, dense, n_samples);
+                tree_.centroid_and_sums(dense, n_samples,
+                                        centroid_row(parent, pos),
                                         centroid_popcount(parent, pos),
                                         target.sum_kq, target.sum_kqsq);
             });
     }
 
-    // Row i of the seed search: first minimum over j > i of sim(i, j)
-    std::pair<Similarity, int> seed_search_row(int32_t nd, int i) {
-        const Node& n = node(nd);
-        const uint64_t* rows = n.centroids.data();
-        const uint32_t* pops = n.centroid_popcounts.data();
+    // Number of ranges of kSumChunkWords words in a row
+    int num_word_chunks() const {
+        return (w64_ + kSumChunkWords - 1) / kSumChunkWords;
+    }
+
+    // The subcluster after position i that is least similar to the one at i
+    // (first minimum over j > i), and that similarity
+    std::pair<Similarity, int> least_similar_after(int32_t node_id, int i) {
+        const Node& node = tree_.nodes_[node_id];
+        const uint64_t* rows = node.centroids.data();
+        const uint32_t* pops = node.centroid_popcounts.data();
         Similarity best = kMaxSimilarity;
         int best_j = -1;
         for_each_intersection_count(
             bytes(rows + static_cast<size_t>(i + 1) * w64_),
-            n.subclusters.size() - i - 1, row_bytes_,
+            node.subclusters.size() - i - 1, row_bytes_,
             bytes(rows + static_cast<size_t>(i) * w64_),
             [&](size_t k, uint32_t intersection) {
                 const int j = i + 1 + static_cast<int>(k);
@@ -1621,71 +1850,87 @@ class BatchedFit {
         return {best, best_j};
     }
 
-    // Exact least similar pair (positions), ties to the smallest (i, j)
-    std::pair<int, int> find_seeds(int32_t nd) {
+    // The least similar pair of positions (i, j) of a node, given
+    // least_similar_after for its first count positions; ties to the smallest
+    // (i, j)
+    static std::pair<int, int> least_similar_pair(
+        const std::pair<Similarity, int>* least_after, int count) {
         Similarity best = kMaxSimilarity;
         int pos1 = -1, pos2 = -1;
-        for (int i = 0; i + 1 < size(nd); ++i) {
-            const auto [sim, j] = seed_search_row(nd, i);
-            if (sim < best) {
-                best = sim;
+        for (int i = 0; i < count; ++i) {
+            if (least_after[i].first < best) {
+                best = least_after[i].first;
                 pos1 = i;
-                pos2 = j;
+                pos2 = least_after[i].second;
             }
         }
         return {pos1, pos2};
+    }
+
+    // The seeds of a split: the exact least similar pair (positions) of a
+    // node
+    std::pair<int, int> find_seeds(int32_t node_id) {
+        std::vector<std::pair<Similarity, int>> least_after(size(node_id) - 1);
+        for (int i = 0; i + 1 < size(node_id); ++i) {
+            least_after[i] = least_similar_after(node_id, i);
+        }
+        return least_similar_pair(least_after.data(),
+                                  static_cast<int>(least_after.size()));
     }
 
     // The positions of the two halves of a split with seeds pos1 and pos2: in
     // node order, each subcluster goes to the more similar seed (ties to the
     // smaller half, then the first one), and no half gets more than half
     // (rounded up) of the subclusters
-    void split_halves(int32_t nd, int pos1, int pos2, std::vector<int>& half1,
-                      std::vector<int>& half2) {
-        const Node& n = node(nd);
-        const int m = static_cast<int>(n.subclusters.size());
-        const int max_half = (m + 1) / 2;
-        const uint8_t* rows = bytes(n.centroids.data());
-        const uint32_t* pops = n.centroid_popcounts.data();
-        std::vector<Similarity> sims1(m), sims2(m);
+    void split_halves(int32_t node_id, int pos1, int pos2,
+                      std::vector<int>& half1, std::vector<int>& half2) {
+        const Node& node = tree_.nodes_[node_id];
+        const int num = static_cast<int>(node.subclusters.size());
+        const int max_half = (num + 1) / 2;
+        const uint8_t* rows = bytes(node.centroids.data());
+        const uint32_t* pops = node.centroid_popcounts.data();
+        std::vector<Similarity> sims1(num), sims2(num);
         for_each_intersection_count(
-            rows, m, row_bytes_, rows + pos1 * row_bytes_,
+            rows, num, row_bytes_, rows + pos1 * row_bytes_,
             [&](size_t i, uint32_t intersection) {
                 sims1[i] = batched_sim(intersection, pops[i], pops[pos1]);
             });
         for_each_intersection_count(
-            rows, m, row_bytes_, rows + pos2 * row_bytes_,
+            rows, num, row_bytes_, rows + pos2 * row_bytes_,
             [&](size_t i, uint32_t intersection) {
                 sims2[i] = batched_sim(intersection, pops[i], pops[pos2]);
             });
         half1.assign(1, pos1);
         half2.assign(1, pos2);
-        for (int i = 0; i < m; ++i) {
+        for (int i = 0; i < num; ++i) {
             if (i == pos1 || i == pos2) {
                 continue;
             }
-            const int n1 = static_cast<int>(half1.size());
-            const int n2 = static_cast<int>(half2.size());
+            const int size1 = static_cast<int>(half1.size());
+            const int size2 = static_cast<int>(half2.size());
             bool to_first =
-                sims1[i] > sims2[i] || (sims1[i] == sims2[i] && n1 <= n2);
-            if (n1 >= max_half) {
+                sims1[i] > sims2[i] || (sims1[i] == sims2[i] && size1 <= size2);
+            if (size1 >= max_half) {
                 to_first = false;
-            } else if (n2 >= max_half) {
+            } else if (size2 >= max_half) {
                 to_first = true;
             }
             (to_first ? half1 : half2).push_back(i);
         }
     }
 
-    // Keep half1 in node nd and move half2 to the (empty) node sibling
-    void apply_split(int32_t nd, int32_t sibling, const std::vector<int>& half1,
+    // Keep half1 in node node_id and move half2 to the (empty) node sibling
+    void apply_split(int32_t node_id, int32_t sibling,
+                     const std::vector<int>& half1,
                      const std::vector<int>& half2) {
-        const std::vector<int32_t> old_subclusters = node(nd).subclusters;
-        const std::vector<uint64_t> old_rows = node(nd).centroids;
-        const std::vector<uint32_t> old_pops = node(nd).centroid_popcounts;
-        node(nd).subclusters.clear();
+        const std::vector<int32_t> old_subclusters =
+            node_at(node_id).subclusters;
+        const std::vector<uint64_t> old_rows = node_at(node_id).centroids;
+        const std::vector<uint32_t> old_pops =
+            node_at(node_id).centroid_popcounts;
+        node_at(node_id).subclusters.clear();
         for (const int pos : half1) {
-            tree_.append_subcluster(nd, old_subclusters[pos],
+            tree_.append_subcluster(node_id, old_subclusters[pos],
                                     old_rows.data() + pos * w64_,
                                     old_pops[pos]);
         }
@@ -1694,12 +1939,12 @@ class BatchedFit {
                                     old_rows.data() + pos * w64_,
                                     old_pops[pos]);
         }
-        if (!node(nd).is_leaf) {
-            for (const int32_t parent : {nd, sibling}) {
+        if (!node_at(node_id).is_leaf) {
+            for (const int32_t parent : {node_id, sibling}) {
                 for (int pos = 0; pos < size(parent); ++pos) {
                     const int32_t child = subcluster_at(parent, pos).child;
-                    node_parent_[child] = parent;
-                    node_parent_pos_[child] = pos;
+                    node_info_[child].parent = parent;
+                    node_info_[child].parent_pos = pos;
                 }
             }
         }
@@ -1707,171 +1952,173 @@ class BatchedFit {
 
     // Add the summary of the new sibling of a split node to their parent (or
     // to a new root); returns the parent. Summaries are set by summarize().
-    int32_t link_sibling(int32_t nd, int32_t sibling) {
+    int32_t link_sibling(int32_t node_id, int32_t sibling) {
         make_room_for_subclusters(2);
-        int32_t parent = node_parent_[nd];
+        int32_t parent = node_info_[node_id].parent;
         if (parent < 0) {
             parent = new_node(false, -1, -1);
             const int32_t summary = new_subcluster();
-            tree_.subclusters_[summary].child = nd;
+            tree_.subclusters_[summary].child = node_id;
             tree_.append_subcluster(parent, summary, zero_row_.data(), 0);
-            node_parent_[nd] = parent;
-            node_parent_pos_[nd] = 0;
+            node_info_[node_id].parent = parent;
+            node_info_[node_id].parent_pos = 0;
             root_ = parent;
         }
         const int32_t summary = new_subcluster();
         tree_.subclusters_[summary].child = sibling;
-        node_parent_[sibling] = parent;
-        node_parent_pos_[sibling] = size(parent);
+        node_info_[sibling].parent = parent;
+        node_info_[sibling].parent_pos = size(parent);
         tree_.append_subcluster(parent, summary, zero_row_.data(), 0);
         return parent;
     }
 
     // Split an overflowing inner node, and its parents if they overflow
-    void split_cascade(int32_t nd) {
+    void split_cascade(int32_t node_id) {
         std::vector<int> half1, half2;
-        while (size(nd) > branching_factor_) {
-            const auto [pos1, pos2] = find_seeds(nd);
-            const int32_t old_parent = node_parent_[nd];
+        while (size(node_id) > branching_factor_) {
+            const auto [pos1, pos2] = find_seeds(node_id);
+            const int32_t old_parent = node_info_[node_id].parent;
             const int32_t sibling =
-                new_node(node(nd).is_leaf, node_parent_[nd], -1);
-            split_halves(nd, pos1, pos2, half1, half2);
-            apply_split(nd, sibling, half1, half2);
-            const int32_t parent = link_sibling(nd, sibling);
-            summarize({nd, sibling});
+                new_node(node_at(node_id).is_leaf, old_parent, -1);
+            split_halves(node_id, pos1, pos2, half1, half2);
+            apply_split(node_id, sibling, half1, half2);
+            const int32_t parent = link_sibling(node_id, sibling);
+            summarize({node_id, sibling});
             if (old_parent < 0) {
                 return;
             }
-            nd = parent;
+            node_id = parent;
         }
     }
 
-    // Group merge of one proposed subcluster (proposals[first:end], with the
-    // same position): merge the whole group if the merge test passes,
-    // otherwise test and add its rows one by one
-    void merge_group(int32_t leaf,
-                     const std::vector<std::pair<int, int>>& proposals,
-                     int first, int end, int thread) {
-        std::vector<uint32_t>& delta = delta_[thread];
-        std::vector<int>& touched = touched_[thread];
-        const int pos = proposals[first].first;
+    // proposals[begin:end] are the rows that chose one subcluster: add them
+    // all if the merge test passes for them together, otherwise test and add
+    // them one by one
+    void merge_group(int32_t leaf, const std::vector<Proposal>& proposals,
+                     int begin, int end, int thread) {
+        BitCounts& counts = thread_scratch_[thread].counts;
+        const int pos = proposals[begin].pos;
         Subcluster& subcluster = subcluster_at(leaf, pos);
-        const uint64_t n = subcluster.n_samples + (end - first);
-        touched.clear();
+        const uint64_t n_samples = subcluster.n_samples + (end - begin);
         uint64_t added = 0;
-        for (int i = first; i < end; ++i) {
-            const int row = proposals[i].second;
+        for (int i = begin; i < end; ++i) {
+            const int row = proposals[i].row;
             added += fp_popcounts_[row];
-            for_each_set_bit(fp(row), row_bytes_, [&](int p) {
-                if (delta[p]++ == 0) {
-                    touched.push_back(p);
-                }
-            });
+            count_row_bits(row, 0, w64_, counts);
         }
-        // Merged sums L + delta: only touched bits change sum_kqsq
+        // Sums of the merged subcluster: only counted bits change sum_kqsq
         const uint64_t sum_kq = subcluster.sum_kq + added;
         uint64_t sum_kqsq = subcluster.sum_kqsq;
-        tree_.with_linear_sum(subcluster, centroid_row(leaf, pos),
-                              [&](auto get_ls) {
-                                  for (const int p : touched) {
-                                      const uint64_t d = delta[p];
-                                      sum_kqsq += 2 * get_ls(p) * d + d * d;
-                                  }
-                              });
-        if (check_merge(sum_kq, sum_kqsq, n)) {
-            tree_.widen_linear_sum(subcluster, centroid_row(leaf, pos), n);
-            with_stored_linear_sum(subcluster.linear_sum, [&](auto* ls) {
-                for (const int p : touched) {
-                    ls[p] += delta[p];
+        tree_.with_linear_sum(
+            subcluster, centroid_row(leaf, pos), [&](auto get_ls) {
+                for (const int p : counts.touched) {
+                    const uint64_t count = counts.count[p];
+                    sum_kqsq += 2 * get_ls(p) * count + count * count;
                 }
             });
-            subcluster.n_samples = n;
+        if (passes_diameter_test(sum_kq, sum_kqsq, n_samples)) {
+            tree_.widen_linear_sum(subcluster, centroid_row(leaf, pos),
+                                   n_samples);
+            add_counts(subcluster, counts);
+            subcluster.n_samples = n_samples;
             subcluster.sum_kq = sum_kq;
             subcluster.sum_kqsq = sum_kqsq;
-            update_centroid(leaf, pos, [&](auto&& visit) {
-                for (const int p : touched) {
-                    visit(p);
-                }
-            });
-            for (int i = first; i < end; ++i) {
-                row_subcluster_[proposals[i].second] =
-                    node(leaf).subclusters[pos];
+            recheck_listed_centroid_bits(leaf, pos, 0, w64_, counts.touched);
+            update_centroid_popcount(leaf, pos);
+            for (int i = begin; i < end; ++i) {
+                row_subcluster_[proposals[i].row] =
+                    node_at(leaf).subclusters[pos];
             }
         } else {
-            for (int i = first; i < end; ++i) {
-                const int row = proposals[i].second;
-                if (check_merge_row(leaf, pos, row)) {
+            for (int i = begin; i < end; ++i) {
+                const int row = proposals[i].row;
+                if (row_passes_diameter_test(leaf, pos, row)) {
                     add_fingerprint(leaf, pos, row);
                 }
             }
         }
-        for (const int p : touched) {
-            delta[p] = 0;
-        }
+        counts.clear();
     }
 
-    // Sorted (leaf, row) pairs of the routed rows, and the ranges of equal
-    // leaves
+    // The routed rows grouped by leaf (ascending leaf id, rows in batch
+    // order), and the range of each leaf
     void group_by_leaf(int begin, int count) {
-        leaf_rows_.clear();
-        for (int o = 0; o < count; ++o) {
-            if (row_leaf_[o] >= 0) {
-                leaf_rows_.emplace_back(row_leaf_[o], begin + o);
+        round_.routed_leaves.clear();
+        for (int i = 0; i < count; ++i) {
+            const int32_t leaf = round_.row_leaf[i];
+            if (leaf >= 0 && node_info_[leaf].num_rows++ == 0) {
+                round_.routed_leaves.push_back(leaf);
             }
         }
-        std::sort(leaf_rows_.begin(), leaf_rows_.end());
-        leaf_row_ranges_.clear();
-        for (size_t i = 0; i < leaf_rows_.size();) {
-            size_t j = i + 1;
-            while (j < leaf_rows_.size() &&
-                   leaf_rows_[j].first == leaf_rows_[i].first) {
-                ++j;
+        std::sort(round_.routed_leaves.begin(), round_.routed_leaves.end());
+        // The ranges start empty, and grow as their rows are added
+        round_.leaf_row_ranges.clear();
+        int num_rows = 0;
+        for (const int32_t leaf : round_.routed_leaves) {
+            node_info_[leaf].leaf_row_range =
+                static_cast<int>(round_.leaf_row_ranges.size());
+            round_.leaf_row_ranges.push_back({num_rows, num_rows});
+            num_rows += node_info_[leaf].num_rows;
+        }
+        round_.leaf_rows.resize(num_rows);
+        for (int i = 0; i < count; ++i) {
+            const int32_t leaf = round_.row_leaf[i];
+            if (leaf >= 0) {
+                LeafRowRange& range =
+                    round_.leaf_row_ranges[node_info_[leaf].leaf_row_range];
+                round_.leaf_rows[range.end++] = {leaf, begin + i};
             }
-            leaf_row_ranges_.emplace_back(static_cast<int>(i),
-                                          static_cast<int>(j));
-            i = j;
         }
     }
 
-    // Leaf phase for the rows routed to one leaf (range r of leaf_rows_)
-    void fit_leaf(int r, bool groups, int thread) {
-        const auto [first, end] = leaf_row_ranges_[r];
-        const int32_t leaf = leaf_rows_[first].first;
-        if (groups && size(leaf) > 0) {
-            // Group proposals against the snapshot of the leaf, then group
-            // merges per proposed subcluster
-            auto& proposals = proposals_[thread];
+    // Place the rows routed to one leaf (leaf_row_ranges[r])
+    void fit_leaf(int r, bool merge_groups, int thread) {
+        const auto [begin, end] = round_.leaf_row_ranges[r];
+        const std::vector<LeafRow>& leaf_rows = round_.leaf_rows;
+        const int32_t leaf = leaf_rows[begin].leaf;
+        if (merge_groups && size(leaf) > 0) {
+            // Test every row against its closest subcluster before any row
+            // is added, then merge the rows that chose the same subcluster
+            std::vector<Proposal>& proposals =
+                thread_scratch_[thread].proposals;
             proposals.clear();
-            for (int i = first; i < end; ++i) {
-                const int row = leaf_rows_[i].second;
+            for (int i = begin; i < end; ++i) {
+                const int row = leaf_rows[i].row;
                 const int pos = closest_pos(leaf, row);
-                if (check_merge_row(leaf, pos, row)) {
-                    proposals.emplace_back(pos, row);
+                if (row_passes_diameter_test(leaf, pos, row)) {
+                    proposals.push_back({pos, row});
                 }
             }
             std::sort(proposals.begin(), proposals.end());
             for (size_t g = 0; g < proposals.size();) {
                 size_t g_end = g + 1;
                 while (g_end < proposals.size() &&
-                       proposals[g_end].first == proposals[g].first) {
+                       proposals[g_end].pos == proposals[g].pos) {
                     ++g_end;
                 }
-                merge_group(leaf, proposals, static_cast<int>(g),
-                            static_cast<int>(g_end), thread);
+                if (g_end - g == 1) {
+                    // Already tested against this subcluster, which has not
+                    // changed since
+                    add_fingerprint(leaf, proposals[g].pos, proposals[g].row);
+                } else {
+                    merge_group(leaf, proposals, static_cast<int>(g),
+                                static_cast<int>(g_end), thread);
+                }
                 g = g_end;
             }
         }
-        // Remaining rows in batch order; the rest retry after a split
-        for (int i = first; i < end; ++i) {
-            const int row = leaf_rows_[i].second;
+        // The rows not placed above, in batch order, until the leaf overflows.
+        // The rest wait for the next round
+        for (int i = begin; i < end; ++i) {
+            const int row = leaf_rows[i].row;
             if (row_subcluster_[row] >= 0) {
                 continue;
             }
             const int pos = size(leaf) == 0 ? -1 : closest_pos(leaf, row);
-            if (pos >= 0 && check_merge_row(leaf, pos, row)) {
+            if (pos >= 0 && row_passes_diameter_test(leaf, pos, row)) {
                 add_fingerprint(leaf, pos, row);
             } else {
-                append_new_leaf_subcluster(leaf, row, thread);
+                append_new_leaf_subcluster(leaf, row);
             }
             if (size(leaf) > branching_factor_) {
                 break;
@@ -1879,169 +2126,230 @@ class BatchedFit {
         }
     }
 
-    // Add the rows accepted this round to the summaries above them, level by
-    // level (one task per changed node)
-    void refresh_summaries(int num_leaves) {
-        if (num_leaves == 0) {
+    // Add the rows placed this round to the summaries above them, level by
+    // level. A summary with few rows is one task. One with many rows is
+    // split in tasks per range of words, so that a node that got most of
+    // the rows of the round does not hold up its level.
+    void refresh_summaries() {
+        if (round_.routed_leaves.empty()) {
             return;
         }
         int leaf_depth = 0;
-        for (int32_t nd = leaf_rows_[0].first; node_parent_[nd] >= 0;
-             nd = node_parent_[nd]) {
+        for (int32_t node_id = round_.routed_leaves[0];
+             node_info_[node_id].parent >= 0;
+             node_id = node_info_[node_id].parent) {
             ++leaf_depth;
         }
-        levels_.assign(leaf_depth + 1, {});
-        for (int r = 0; r < num_leaves; ++r) {
-            const int32_t leaf = leaf_rows_[leaf_row_ranges_[r].first].first;
-            leaf_row_range_[leaf] = r;
+        // The nodes with routed rows below them (the root has no summary)
+        std::vector<std::vector<int32_t>>& levels = round_.levels;
+        levels.assign(leaf_depth + 1, {});
+        size_t num_changed = 0;
+        for (const int32_t leaf : round_.routed_leaves) {
+            const int num_rows = node_info_[leaf].num_rows;
             int level = leaf_depth;
-            for (int32_t nd = leaf; node_parent_[nd] >= 0;
-                 nd = node_parent_[nd], --level) {
-                if (!dirty_[nd]) {
-                    dirty_[nd] = 1;
-                    levels_[level].push_back(nd);
+            for (int32_t node_id = leaf; node_info_[node_id].parent >= 0;
+                 node_id = node_info_[node_id].parent, --level) {
+                NodeInfo& info = node_info_[node_id];
+                if (info.placed_slot < 0) {
+                    info.placed_slot = static_cast<int>(num_changed++);
+                    levels[level].push_back(node_id);
+                }
+                if (node_id != leaf) {
+                    info.num_rows += num_rows;
                 }
             }
         }
-        // The rows accepted below a changed node this round; each level adds
-        // their set bits to the summary of the node
-        size_t num_dirty = 0;
+        if (round_.placed_rows.size() < num_changed) {
+            round_.placed_rows.resize(num_changed);
+        }
         for (int level = leaf_depth; level > 0; --level) {
-            for (const int32_t nd : levels_[level]) {
-                delta_slot_[nd] = static_cast<int>(num_dirty++);
+            refresh_level(levels[level]);
+        }
+        for (int level = leaf_depth; level > 0; --level) {
+            for (const int32_t node_id : levels[level]) {
+                node_info_[node_id].num_rows = 0;
+                node_info_[node_id].leaf_row_range = -1;
+                node_info_[node_id].placed_slot = -1;
             }
         }
-        if (accepted_.size() < num_dirty) {
-            accepted_.resize(num_dirty);
-        }
-        for (int level = leaf_depth; level > 0; --level) {
-            const auto& nodes = levels_[level];
-            pool_.parallel_for(static_cast<int64_t>(nodes.size()), 1,
-                               [&](int64_t k, int thread) {
-                                   refresh_summary(nodes[k], thread);
-                               });
-        }
-        for (int level = leaf_depth; level > 0; --level) {
-            for (const int32_t nd : levels_[level]) {
-                delta_slot_[nd] = -1;
-                dirty_[nd] = 0;
-            }
-        }
-        for (int r = 0; r < num_leaves; ++r) {
-            leaf_row_range_[leaf_rows_[leaf_row_ranges_[r].first].first] = -1;
+        if (leaf_depth == 0) {
+            // The root is the only leaf
+            node_info_[root_].num_rows = 0;
+            node_info_[root_].leaf_row_range = -1;
         }
     }
 
-    void refresh_summary(int32_t nd, int thread) {
-        std::vector<int>& accepted = accepted_[delta_slot_[nd]];
-        accepted.clear();
-        if (node(nd).is_leaf) {
-            const auto [first, end] = leaf_row_ranges_[leaf_row_range_[nd]];
-            for (int i = first; i < end; ++i) {
-                if (row_subcluster_[leaf_rows_[i].second] >= 0) {
-                    accepted.push_back(leaf_rows_[i].second);
+    // Refresh the summaries of the changed nodes of one level
+    void refresh_level(const std::vector<int32_t>& nodes) {
+        const int chunks = num_word_chunks();
+        std::vector<int32_t>& chunked_nodes = round_.chunked_nodes;
+        std::vector<SummaryTask>& tasks = round_.summary_tasks;
+        chunked_nodes.clear();
+        tasks.clear();
+        const auto is_chunked = [&](int32_t node_id) {
+            return chunks > 1 &&
+                   node_info_[node_id].num_rows >= kChunkedRefreshRows;
+        };
+        for (const int32_t node_id : nodes) {
+            if (is_chunked(node_id)) {
+                chunked_nodes.push_back(node_id);
+                for (int w0 = 0; w0 < w64_; w0 += kSumChunkWords) {
+                    tasks.push_back({node_id, w0,
+                                     std::min(w64_, w0 + kSumChunkWords),
+                                     false});
+                }
+            }
+        }
+        const size_t num_chunk_tasks = tasks.size();
+        for (const int32_t node_id : nodes) {
+            if (!is_chunked(node_id)) {
+                tasks.push_back({node_id, 0, w64_, true});
+            }
+        }
+        if (!chunked_nodes.empty()) {
+            pool_.parallel_for(static_cast<int64_t>(chunked_nodes.size()), 1,
+                               [&](int64_t k, int) {
+                                   prepare_summary_refresh(chunked_nodes[k]);
+                               });
+        }
+        std::vector<std::pair<uint64_t, uint64_t>>& sums =
+            round_.summary_task_sums;
+        sums.resize(tasks.size());
+        pool_.parallel_for(static_cast<int64_t>(tasks.size()), 1,
+                           [&](int64_t t, int thread) {
+                               const SummaryTask& task = tasks[t];
+                               if (task.whole) {
+                                   prepare_summary_refresh(task.node_id);
+                               }
+                               sums[t] = refresh_summary_words(task, thread);
+                               if (task.whole) {
+                                   add_summary_sums(task.node_id, sums[t]);
+                                   update_summary_popcount(task.node_id);
+                               }
+                           });
+        for (size_t t = 0; t < num_chunk_tasks; ++t) {
+            add_summary_sums(tasks[t].node_id, sums[t]);
+        }
+        for (const int32_t node_id : chunked_nodes) {
+            update_summary_popcount(node_id);
+        }
+    }
+
+    // The part of a refresh that is done once per summary: collect the rows
+    // placed this round below a changed node (its own rows for a leaf, those
+    // of its changed children otherwise), widen the linear sum of its summary
+    // for them and set its number of fingerprints
+    void prepare_summary_refresh(int32_t node_id) {
+        const NodeInfo& info = node_info_[node_id];
+        std::vector<int>& placed = round_.placed_rows[info.placed_slot];
+        placed.clear();
+        if (node_at(node_id).is_leaf) {
+            const auto [begin, end] =
+                round_.leaf_row_ranges[info.leaf_row_range];
+            for (int i = begin; i < end; ++i) {
+                const int row = round_.leaf_rows[i].row;
+                if (row_subcluster_[row] >= 0) {
+                    placed.push_back(row);
                 }
             }
         } else {
-            for (int pos = 0; pos < size(nd); ++pos) {
-                const int slot = delta_slot_[subcluster_at(nd, pos).child];
+            for (int pos = 0; pos < size(node_id); ++pos) {
+                const int slot =
+                    node_info_[subcluster_at(node_id, pos).child].placed_slot;
                 if (slot >= 0) {
-                    accepted.insert(accepted.end(), accepted_[slot].begin(),
-                                    accepted_[slot].end());
+                    placed.insert(placed.end(),
+                                  round_.placed_rows[slot].begin(),
+                                  round_.placed_rows[slot].end());
                 }
             }
         }
-        std::vector<uint32_t>& delta = delta_[thread];
-        std::vector<int>& touched = touched_[thread];
-        touched.clear();
-        for (const int row : accepted) {
-            for_each_set_bit(fp(row), row_bytes_, [&](int p) {
-                if (delta[p]++ == 0) {
-                    touched.push_back(p);
-                }
-            });
-        }
-        const int32_t parent = node_parent_[nd];
-        const int pos = node_parent_pos_[nd];
-        Subcluster& target = subcluster_at(parent, pos);
-        const uint64_t n = target.n_samples + accepted.size();
-        tree_.widen_linear_sum(target, centroid_row(parent, pos), n);
-        uint64_t add_kq = 0, add_kqsq = 0;
-        with_stored_linear_sum(target.linear_sum, [&](auto* ls) {
-            using V = std::remove_reference_t<decltype(*ls)>;
-            for (const int p : touched) {
-                const uint64_t d = delta[p], l = ls[p];
-                add_kq += d;
-                add_kqsq += 2 * l * d + d * d;
-                ls[p] = static_cast<V>(l + d);
-                delta[p] = 0;
-            }
-        });
-        target.n_samples = n;
-        target.sum_kq += add_kq;
-        target.sum_kqsq += add_kqsq;
-        update_centroid(parent, pos, [&](auto&& visit) {
-            for (const int p : touched) {
-                visit(p);
-            }
-        });
+        Subcluster& summary = summary_of(node_id);
+        const uint64_t n_samples = summary.n_samples + placed.size();
+        tree_.widen_linear_sum(
+            summary, centroid_row(info.parent, info.parent_pos), n_samples);
+        summary.n_samples = n_samples;
     }
 
-    // Seeds and halves of every overflowing leaf (rows of the pair triangles
-    // in parallel, reduced in order)
-    void find_leaf_splits(int num_leaves) {
-        overflowing_leaves_.clear();
-        for (int r = 0; r < num_leaves; ++r) {
-            const int32_t leaf = leaf_rows_[leaf_row_ranges_[r].first].first;
+    // Add the rows placed below the node of the task to its summary, for the
+    // bits in the words of the task; returns what that adds to sum_kq and
+    // sum_kqsq
+    std::pair<uint64_t, uint64_t> refresh_summary_words(const SummaryTask& task,
+                                                        int thread) {
+        const NodeInfo& info = node_info_[task.node_id];
+        BitCounts& counts = thread_scratch_[thread].counts;
+        for (const int row : round_.placed_rows[info.placed_slot]) {
+            count_row_bits(row, task.w0, task.w1, counts);
+        }
+        const std::pair<uint64_t, uint64_t> sums =
+            add_counts(summary_of(task.node_id), counts);
+        recheck_listed_centroid_bits(info.parent, info.parent_pos, task.w0,
+                                     task.w1, counts.touched);
+        counts.clear();
+        return sums;
+    }
+
+    void add_summary_sums(int32_t node_id, std::pair<uint64_t, uint64_t> sums) {
+        Subcluster& summary = summary_of(node_id);
+        summary.sum_kq += sums.first;
+        summary.sum_kqsq += sums.second;
+    }
+
+    void update_summary_popcount(int32_t node_id) {
+        update_centroid_popcount(node_info_[node_id].parent,
+                                 node_info_[node_id].parent_pos);
+    }
+
+    // The seeds and the two halves of every overflowing leaf.
+    // least_similar_after runs in parallel over the positions of all those
+    // leaves
+    void find_leaf_splits() {
+        std::vector<int32_t>& overflowing = splits_.overflowing_leaves;
+        overflowing.clear();
+        for (const int32_t leaf : round_.routed_leaves) {
             if (size(leaf) > branching_factor_) {
-                overflowing_leaves_.push_back(leaf);  // ascending node id
+                overflowing.push_back(leaf);  // ascending node id
             }
         }
-        const int num_splits = static_cast<int>(overflowing_leaves_.size());
-        halves1_.resize(num_splits);
-        halves2_.resize(num_splits);
+        const int num_splits = static_cast<int>(overflowing.size());
+        splits_.halves1.resize(num_splits);
+        splits_.halves2.resize(num_splits);
         if (num_splits == 0) {
             return;
         }
-        seed_tasks_.clear();
-        seed_task_offset_.assign(num_splits + 1, 0);
+        std::vector<SeedTask>& tasks = splits_.seed_tasks;
+        std::vector<int>& offset = splits_.seed_task_offset;
+        std::vector<std::pair<Similarity, int>>& best = splits_.seed_task_best;
+        tasks.clear();
+        offset.assign(num_splits + 1, 0);
         for (int s = 0; s < num_splits; ++s) {
-            const int m = size(overflowing_leaves_[s]);
-            seed_task_offset_[s + 1] = seed_task_offset_[s] + m - 1;
-            for (int i = 0; i + 1 < m; ++i) {
-                seed_tasks_.emplace_back(s, i);
+            const int num = size(overflowing[s]);
+            offset[s + 1] = offset[s] + num - 1;
+            for (int i = 0; i + 1 < num; ++i) {
+                tasks.push_back({s, i});
             }
         }
-        seed_task_best_.resize(seed_tasks_.size());
-        pool_.parallel_for(
-            static_cast<int64_t>(seed_tasks_.size()), 2, [&](int64_t t, int) {
-                seed_task_best_[t] =
-                    seed_search_row(overflowing_leaves_[seed_tasks_[t].first],
-                                    seed_tasks_[t].second);
-            });
+        best.resize(tasks.size());
+        pool_.parallel_for(static_cast<int64_t>(tasks.size()),
+                           kSeedChunkPositions, [&](int64_t t, int) {
+                               best[t] = least_similar_after(
+                                   overflowing[tasks[t].split], tasks[t].pos);
+                           });
         pool_.parallel_for(num_splits, 1, [&](int64_t s, int) {
-            Similarity best = kMaxSimilarity;
-            int pos1 = -1, pos2 = -1;
-            for (int t = seed_task_offset_[s]; t < seed_task_offset_[s + 1];
-                 ++t) {
-                if (seed_task_best_[t].first < best) {
-                    best = seed_task_best_[t].first;
-                    pos1 = t - seed_task_offset_[s];
-                    pos2 = seed_task_best_[t].second;
-                }
-            }
-            split_halves(overflowing_leaves_[s], pos1, pos2, halves1_[s],
-                         halves2_[s]);
+            const auto [pos1, pos2] = least_similar_pair(
+                best.data() + offset[s], offset[s + 1] - offset[s]);
+            split_halves(overflowing[s], pos1, pos2, splits_.halves1[s],
+                         splits_.halves2[s]);
         });
     }
 
-    // Split the leaves (serial, ascending leaf id), with inner split cascades
+    // Serial: split the overflowing leaves by ascending node id, and the
+    // inner nodes that overflow in turn
     void split_leaves() {
         std::vector<int32_t> pending;
-        for (size_t s = 0; s < overflowing_leaves_.size(); ++s) {
-            const int32_t leaf = overflowing_leaves_[s];
-            const int32_t sibling = new_node(true, node_parent_[leaf], -1);
-            apply_split(leaf, sibling, halves1_[s], halves2_[s]);
+        for (size_t s = 0; s < splits_.overflowing_leaves.size(); ++s) {
+            const int32_t leaf = splits_.overflowing_leaves[s];
+            const int32_t sibling = new_node(true, node_info_[leaf].parent, -1);
+            apply_split(leaf, sibling, splits_.halves1[s], splits_.halves2[s]);
             const int32_t parent = link_sibling(leaf, sibling);
             pending.push_back(leaf);
             pending.push_back(sibling);
@@ -2054,35 +2362,44 @@ class BatchedFit {
         summarize(pending);
     }
 
-    void round(int begin, int count, bool groups) {
-        // Route against the snapshot of the tree (read only)
-        pool_.parallel_for(count, 4, [&](int64_t o, int) {
-            const int row = begin + static_cast<int>(o);
-            row_leaf_[o] = -1;
+    void run_round(int begin, int count, bool merge_groups) {
+        // Route the unplaced rows to leaves. The tree is only read
+        pool_.parallel_for(count, kRouteChunkRows, [&](int64_t i, int) {
+            const int row = begin + static_cast<int>(i);
+            round_.row_leaf[i] = -1;
             if (row_subcluster_[row] >= 0) {
                 return;
             }
-            int32_t nd = root_;
-            while (!node(nd).is_leaf) {
-                nd = subcluster_at(nd, closest_pos(nd, row)).child;
+            int32_t node_id = root_;
+            while (!node_at(node_id).is_leaf) {
+                node_id =
+                    subcluster_at(node_id, closest_pos(node_id, row)).child;
             }
-            row_leaf_[o] = nd;
+            round_.row_leaf[i] = node_id;
         });
         group_by_leaf(begin, count);
-        const int num_leaves = static_cast<int>(leaf_row_ranges_.size());
-        make_room_for_subclusters(leaf_rows_.size());
-        pool_.parallel_for(num_leaves, 1, [&](int64_t r, int thread) {
-            fit_leaf(static_cast<int>(r), groups, thread);
-        });
-        refresh_summaries(num_leaves);
-        find_leaf_splits(num_leaves);
+        // A leaf stops taking rows once it overflows, which bounds the
+        // subclusters this round can create
+        size_t max_new_subclusters = 0;
+        for (const int32_t leaf : round_.routed_leaves) {
+            max_new_subclusters += std::min(node_info_[leaf].num_rows,
+                                            branching_factor_ + 1 - size(leaf));
+        }
+        make_room_for_subclusters(max_new_subclusters);
+        pool_.parallel_for(static_cast<int64_t>(round_.leaf_row_ranges.size()),
+                           1, [&](int64_t r, int thread) {
+                               fit_leaf(static_cast<int>(r), merge_groups,
+                                        thread);
+                           });
+        refresh_summaries();
+        find_leaf_splits();
         split_leaves();
     }
 
     Tree& tree_;
-    const uint8_t* fps_;
-    int n_;
-    size_t row_bytes_;
+    const uint8_t* fps_;  // the input rows, input_row_bytes_ each
+    int num_rows_;
+    size_t input_row_bytes_, row_bytes_;
     int w64_, n_bits_;
     double threshold_;
     int branching_factor_, batch_size_;
@@ -2090,27 +2407,16 @@ class BatchedFit {
     std::atomic<int32_t> num_subclusters_{0};
     int32_t root_ = -1;
     std::vector<uint32_t> fp_popcounts_;
-    std::vector<int32_t> row_subcluster_;  // -1: not placed yet
+    std::vector<int32_t> row_subcluster_;  // -1: unplaced
     std::vector<uint64_t> zero_row_;
-    // per node
-    std::vector<int32_t> node_parent_, node_parent_pos_;
-    std::vector<int> delta_slot_, leaf_row_range_;
-    std::vector<uint8_t> dirty_;
-    // round scratch
-    std::vector<int32_t> row_leaf_;  // leaf each batch row is routed to
-    std::vector<int32_t> overflowing_leaves_;
-    std::vector<int> seed_task_offset_;
-    std::vector<std::pair<int32_t, int>> leaf_rows_;
-    std::vector<std::pair<int, int>> leaf_row_ranges_, seed_tasks_;
-    std::vector<std::pair<Similarity, int>> seed_task_best_;
-    std::vector<std::vector<int32_t>> levels_;
-    std::vector<std::vector<int>> halves1_, halves2_, accepted_;
-    std::vector<std::vector<uint64_t>> dense_;
-    // per thread scratch
-    std::vector<std::vector<uint32_t>> delta_;
-    std::vector<std::vector<int>> touched_;
-    std::vector<std::vector<std::pair<int, int>>> proposals_;
-    std::vector<std::vector<uint64_t>> fp_words_;
+    std::vector<NodeInfo> node_info_;            // per node of the tree
+    std::vector<ThreadScratch> thread_scratch_;  // per thread
+    RoundScratch round_;
+    SplitScratch splits_;
+    // The rows of the current batch as whole words (see load_batch)
+    const uint8_t* batch_fps_ = nullptr;
+    int batch_begin_ = 0;
+    std::vector<uint8_t> padded_batch_;
 };
 
 // ----------------------------------------------------------------- bindings
@@ -2149,9 +2455,10 @@ MergeCriterion to_criterion(const py::tuple& t) {
     return c;
 }
 
-void fit(Tree& tree, const py::array_t<uint8_t, py::array::c_style>& X,
-         const py::object& ids, int64_t start, const py::object& weights,
-         const py::tuple& merge, int branching_factor) {
+using PackedArray = py::array_t<uint8_t, py::array::c_style>;
+
+// Packed fingerprints of the tree's width, one per row
+void check_packed_rows(const Tree& tree, const PackedArray& X) {
     if (X.ndim() != 2) {
         throw std::invalid_argument("fingerprints must be a 2D array");
     }
@@ -2160,18 +2467,31 @@ void fit(Tree& tree, const py::array_t<uint8_t, py::array::c_style>& X,
             "fingerprints have " + std::to_string(X.shape(1)) +
             " bytes, expected " + std::to_string(tree.n_bytes()));
     }
+}
+
+// The molecule indices of rows fingerprints (null if ids is None); id_arr keeps
+// them alive
+const int64_t* checked_ids(const py::object& ids, int64_t rows,
+                           Int64Array& id_arr) {
+    if (ids.is_none()) {
+        return nullptr;
+    }
+    id_arr = ids.cast<Int64Array>();
+    if (id_arr.ndim() != 1 || id_arr.shape(0) < rows) {
+        throw std::invalid_argument("not enough indices");
+    }
+    return id_arr.data();
+}
+
+void fit(Tree& tree, const PackedArray& X, const py::object& ids, int64_t start,
+         const py::object& weights, const py::tuple& merge,
+         int branching_factor) {
+    check_packed_rows(tree, X);
     const int64_t rows = X.shape(0);
     Int64Array id_arr;
     UInt64Array w_arr;
-    const int64_t* id_ptr = nullptr;
+    const int64_t* id_ptr = checked_ids(ids, rows, id_arr);
     const uint64_t* w_ptr = nullptr;
-    if (!ids.is_none()) {
-        id_arr = ids.cast<Int64Array>();
-        if (id_arr.ndim() != 1 || id_arr.shape(0) < rows) {
-            throw std::invalid_argument("not enough indices");
-        }
-        id_ptr = id_arr.data();
-    }
     if (!weights.is_none()) {
         w_arr = weights.cast<UInt64Array>();
         if (w_arr.ndim() != 1 || w_arr.shape(0) < rows) {
@@ -2238,19 +2558,13 @@ void fit_buffers(Tree& tree, const py::array& X, const py::object& idx,
     }
 }
 
-// Batched fit (bitbirch_batched.hpp) of packed fingerprints into an empty
-// tree, with the 'diameter' criterion
-void fit_batched(Tree& tree, const py::array_t<uint8_t, py::array::c_style>& X,
-                 const py::object& ids, int64_t start, double threshold,
-                 int branching_factor, int batch_size, int num_threads) {
-    if (X.ndim() != 2) {
-        throw std::invalid_argument("fingerprints must be a 2D array");
-    }
-    if (X.shape(1) != tree.n_bytes()) {
-        throw std::invalid_argument(
-            "fingerprints have " + std::to_string(X.shape(1)) +
-            " bytes, expected " + std::to_string(tree.n_bytes()));
-    }
+// Batched fit (BatchedFit) of packed fingerprints into an empty tree, with the
+// 'diameter' criterion. The GIL is released during the fit, so the caller must
+// not use the tree or change X until it returns.
+void fit_batched(Tree& tree, const PackedArray& X, const py::object& ids,
+                 int64_t start, double threshold, int branching_factor,
+                 int batch_size, int num_threads) {
+    check_packed_rows(tree, X);
     if (!tree.is_empty()) {
         throw std::invalid_argument("a batched fit requires an empty tree");
     }
@@ -2272,34 +2586,31 @@ void fit_batched(Tree& tree, const py::array_t<uint8_t, py::array::c_style>& X,
         throw std::invalid_argument("too many fingerprints for a batched fit");
     }
     Int64Array id_arr;
-    const int64_t* id_ptr = nullptr;
-    if (!ids.is_none()) {
-        id_arr = ids.cast<Int64Array>();
-        if (id_arr.ndim() != 1 || id_arr.shape(0) < rows) {
-            throw std::invalid_argument("not enough indices");
-        }
-        id_ptr = id_arr.data();
-    }
-    const int n = static_cast<int>(rows);
-    const int n_bytes = tree.n_bytes();
-    const size_t row_bytes = tree.row_bytes();
-    SpinPool pool(num_threads);
-    // Rows must be whole 64 bit words: copied and zero padded if they are not
+    const int64_t* id_ptr = checked_ids(ids, rows, id_arr);
+    const int num_rows = static_cast<int>(rows);
     const uint8_t* fps = X.data();
-    std::vector<uint8_t> padded;
-    if (row_bytes != static_cast<size_t>(n_bytes)) {
-        padded.assign(static_cast<size_t>(n) * row_bytes, 0);
-        for (int64_t i = 0; i < n; ++i) {
-            std::memcpy(padded.data() + i * row_bytes, fps + i * n_bytes,
-                        n_bytes);
+    // Lets python handle signals (Ctrl-C) during the fit: checked on the
+    // calling thread, and not more often than every 100 ms because taking the
+    // GIL can wait for other python threads
+    auto last_check = std::chrono::steady_clock::now();
+    auto check_signals = [&last_check] {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_check < std::chrono::milliseconds(100)) {
+            return;
         }
-        fps = padded.data();
-    }
+        last_check = now;
+        py::gil_scoped_acquire gil;
+        if (PyErr_CheckSignals() != 0) {
+            throw py::error_already_set();
+        }
+    };
     try {
-        BatchedFit fit(tree, fps, n, threshold, branching_factor, batch_size,
-                       pool);
-        fit.run();
-        fit.finish(id_ptr, start);
+        py::gil_scoped_release release;
+        SpinPool pool(num_threads);
+        BatchedFit batched(tree, fps, num_rows, threshold, branching_factor,
+                           batch_size, pool);
+        batched.run(check_signals);
+        batched.finish(id_ptr, start);
     } catch (...) {
         tree = Tree(tree.n_features());
         throw;

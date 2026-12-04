@@ -77,13 +77,7 @@ class _CppTree:
                 "The C++ BitBirch tree requires packed uint8 or unpacked integer"
                 f" fingerprints, {_NO_CPP_TREE_HINT}"
             )
-        num = len(X)
-        ids = None
-        if reinsert_indices is not None:
-            ids = np.fromiter(
-                itertools.islice(reinsert_indices, num), dtype=np.int64, count=-1
-            )
-            num = len(ids)
+        ids, num = _ids_and_num(reinsert_indices, len(X))
         w = None
         if weights is not None:
             w = np.fromiter(itertools.islice(weights, num), dtype=np.uint64, count=-1)
@@ -116,31 +110,21 @@ class _CppTree:
         batch_size: int,
         num_threads: int,
     ) -> None:
-        merge = _cpp_merge_params(params.merge_accept_fn, params.threshold)
-        if merge is None or merge[0] != "diameter":
-            raise ValueError(
-                "Batched fits only support the 'diameter' merge criterion,"
-                f" got {params.merge_accept_fn!r}"
-            )
-        if not _cpp_tree_supports_input(X, input_is_packed):
-            raise ValueError(
-                "Batched fits require packed uint8 or unpacked integer fingerprints"
-            )
-        num = len(X)
-        ids = None
-        if reinsert_indices is not None:
-            ids = np.fromiter(
-                itertools.islice(reinsert_indices, num), dtype=np.int64, count=-1
-            )
-            num = len(ids)
+        # The caller has checked the requirements with _check_batched_fit
+        ids, num = _ids_and_num(reinsert_indices, len(X))
+        if num == 0:
+            # As in serial fits, nothing to do if reinsert_indices is empty
+            return
+        # More batch rows or threads than fingerprints change nothing, and the C++
+        # function takes both as 32 bit ints
         self._tree.fit_batched(
             _cpp_packed_rows(X, 0, num, input_is_packed, n_features),
             ids,
             self.num_fitted_fps,
             params.threshold,
             params.branching_factor,
-            batch_size,
-            num_threads,
+            min(batch_size, num),
+            min(num_threads, num),
         )
         self.num_fitted_fps += num
 
@@ -228,6 +212,41 @@ def _cpp_tree_is_available() -> bool:
     return _cpp_bitbirch is not None
 
 
+def _check_batched_fit(
+    X: tp.Any,
+    input_is_packed: bool,
+    weights: tp.Iterable[int] | None,
+    params: _FitParams,
+    num_fitted_fps: int,
+) -> None:
+    # All the requirements of a batched fit. The C++ function checks again what it
+    # needs to read its arguments safely
+    if num_fitted_fps > 0:
+        raise ValueError(
+            "Batched fits require an unfitted tree: call reset() first, or set"
+            " batch_size = None to insert into the fitted tree serially"
+        )
+    if not _cpp_tree_is_available():
+        raise ValueError(
+            "Batched fits require the C++ extensions of bblean, and"
+            " BITBIRCH_NO_CPP_TREE must not be set"
+        )
+    if weights is not None:
+        raise ValueError("Batched fits do not support weights")
+    merge = _cpp_merge_params(params.merge_accept_fn, params.threshold)
+    if merge is None or merge[0] != "diameter":
+        raise ValueError(
+            "Batched fits only support the 'diameter' merge criterion,"
+            f" got {params.merge_accept_fn!r}"
+        )
+    if params.branching_factor < 3:
+        raise ValueError("Batched fits require branching_factor >= 3")
+    if not _cpp_tree_supports_input(X, input_is_packed):
+        raise ValueError(
+            "Batched fits require packed uint8 or unpacked integer fingerprints"
+        )
+
+
 def _cpp_tree_supports(params: _FitParams, n_features: int) -> bool:
     return (
         _cpp_tree_is_available()
@@ -250,6 +269,17 @@ def _cpp_tree_supports_input(X: tp.Any, input_is_packed: bool) -> bool:
     if input_is_packed:
         return all(a.dtype == np.uint8 for a in arrays)
     return all(a.dtype.kind in "bui" for a in arrays)
+
+
+def _ids_and_num(
+    reinsert_indices: tp.Iterable[int] | None, num: int
+) -> tuple[NDArray[np.int64] | None, int]:
+    # The molecule indices of the fingerprints to fit (None: they are numbered in
+    # input order), and how many to fit: one per index, at most num
+    if reinsert_indices is None:
+        return None, num
+    ids = np.fromiter(itertools.islice(reinsert_indices, num), dtype=np.int64, count=-1)
+    return ids, len(ids)
 
 
 def _cpp_packed_rows(
