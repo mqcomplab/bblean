@@ -1340,8 +1340,10 @@ def _run(
             "--batch-size",
             rich_help_panel="Advanced",
             help="Cluster with the multithreaded batched algorithm, with this batch"
-            " size, instead of the serial one. Requires the C++ extensions and"
-            " '--set-merge diameter'. Refinement and reclustering are serial",
+            " size, instead of the serial one. The clusters change with the batch"
+            " size (1024 to 4096 is a reasonable starting range). Requires the C++"
+            " extensions and '--set-merge diameter'. Several input files are"
+            " loaded into memory together. Refinement and reclustering are serial",
         ),
     ] = None,
     num_threads: Annotated[
@@ -1349,7 +1351,8 @@ def _run(
         Option(
             "--threads",
             rich_help_panel="Advanced",
-            help="Num. threads for --batch-size (default: all available CPUs)",
+            help="Num. threads for --batch-size (default: all available CPUs)."
+            " In a container with a CPU limit, set it to that limit",
         ),
     ] = None,
     verbose: Annotated[
@@ -1469,8 +1472,6 @@ def _run(
                     n_features=n_features,
                     input_is_packed=input_is_packed,
                 )
-            # Refinement and reclustering reinsert serially
-            tree.batch_size = None
         else:
             for file in input_files:
                 # Fitting a file uses mmap internally, and releases memory in a
