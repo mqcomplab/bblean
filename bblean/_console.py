@@ -59,7 +59,6 @@ If you find this software useful please cite the following articles:
                 f"- Output directory: {config['out_dir']}\n",
                 end="",
             )
-        bb_variant = config.get("bitbirch_variant", "lean")
         max_files = config.get("max_files", None)
         max_fps = config.get("max_fps", None)
         if "tolerance" in config["merge_criterion"]:
@@ -79,10 +78,6 @@ If you find this software useful please cite the following articles:
             self.print(
                 f"- Refine threshold change: {config['refine_threshold_change']}\n",
                 end="",
-            )
-        if bb_variant != "lean":
-            self.print(
-                "- [bold]DEBUG:[/bold] Using bitbirch version: {variant}\n", end=""
             )
         if max_files is not None:
             self.print(
@@ -125,7 +120,6 @@ If you find this software useful please cite the following articles:
         full_refinement_before_midsection = config.get(
             "full_refinement_before_midsection", False
         )
-        bb_variant = config.get("bitbirch_variant", "lean")
         max_files = config.get("max_files", None)
         bin_size = config.get("bin_size", None)
         max_fps = config.get("max_fps", None)
@@ -140,10 +134,6 @@ If you find this software useful please cite the following articles:
             self.print(
                 f"- Full refinement before midsection: {full_refinement_before_midsection}\n",  # noqa:E501
                 end="",
-            )
-        if bb_variant != "lean":
-            self.print(
-                "- [bold]DEBUG:[/bold] Using bitbirch version: {variant}\n", end=""
             )
         if max_files is not None:
             self.print(

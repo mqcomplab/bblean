@@ -22,7 +22,6 @@ from bblean._memory import launch_monitor_rss_daemon, resolve_mem_metric
 from bblean._timer import Timer
 from bblean._config import DEFAULTS, collect_system_specs_and_dump_config, TSNE_SEED
 from bblean.utils import (
-    _import_bitbirch_variant,
     batched,
     _save_compact_clusters,
     _load_cluster_members,
@@ -1327,14 +1326,6 @@ def _run(
             hidden=True,
         ),
     ] = None,
-    variant: Annotated[
-        str,
-        Option(
-            "--bb-variant",
-            help="Use different bitbirch variants, *only for debugging*.",
-            hidden=True,
-        ),
-    ] = "lean",
     copy_inputs: Annotated[
         bool,
         Option(
@@ -1371,11 +1362,10 @@ def _run(
     r"""Run standard, serial BitBIRCH clustering over `*.npy` fingerprint files"""
     # TODO: Remove code duplication with multiround
     from bblean._console import get_console
+    from bblean.bitbirch import BitBirch
     from bblean.fingerprints import _get_fps_file_num
 
     console = get_console(silent=not verbose)
-    if variant == "int64" and input_is_packed:
-        raise ValueError("Packed inputs are not supported for the int64 variant")
     if refine_rounds is None:
         refine_rounds = 1 if refine_num > 0 else 0
     if refine_rounds > 0 and refine_num == 0:
@@ -1386,8 +1376,6 @@ def _run(
         compact_cluster_files, build_idx
     )
     ctx.params["compact_cluster_files"] = compact_cluster_files
-
-    BitBirch, set_merge = _import_bitbirch_variant(variant)
 
     # NOTE: Files are sorted according to name
     if input_ is None:
@@ -1435,16 +1423,12 @@ def _run(
 
     timer = Timer()
     timer.init_timing("total")
-    if "lean" not in variant:
-        set_merge(merge_criterion, tolerance=tolerance)
-        tree = BitBirch(branching_factor=branching_factor, threshold=threshold)
-    else:
-        tree = BitBirch(
-            branching_factor=branching_factor,
-            threshold=threshold,
-            merge_criterion=merge_criterion,
-            tolerance=tolerance,
-        )
+    tree = BitBirch(
+        branching_factor=branching_factor,
+        threshold=threshold,
+        merge_criterion=merge_criterion,
+        tolerance=tolerance,
+    )
     with console.status("[italic]BitBirching...[/italic]", spinner="dots"):
         for file in input_files:
             # Fitting a file uses mmap internally, and releases memory in a smart way
@@ -1477,15 +1461,11 @@ def _run(
                 tree.recluster_inplace(shuffle=recluster_shuffle)
 
     if save_tree:
-        if variant != "lean":
-            console.print("Can't save tree for non-lean variants", style="red")
-        else:
-            # TODO: Find alternative solution
-            tree.save(out_dir / "bitbirch.pkl")
-    if variant == "lean":
-        tree.delete_internal_nodes()
+        # TODO: Find alternative solution
+        tree.save(out_dir / "bitbirch.pkl")
+    tree.delete_internal_nodes()
     # Dump outputs (peak memory, timings, config, cluster ids)
-    if save_centroids and variant == "lean":
+    if save_centroids:
         output = tree.get_centroids_mol_ids()
         cluster_mol_ids = output["mol_ids"]
         if compact_cluster_files:
@@ -1495,8 +1475,6 @@ def _run(
             with open(out_dir / "cluster-centroids-packed.pkl", mode="wb") as f:
                 pickle.dump(output["centroids"], f)
     else:
-        if save_centroids:
-            console.print("Can't save centroids for non-lean variants", style="red")
         cluster_mol_ids = tree.get_cluster_mol_ids()
     if compact_cluster_files:
         _save_compact_clusters(cluster_mol_ids, out_dir, "cluster")
@@ -1690,14 +1668,6 @@ def _multiround(
         Option(help="Bin size for chunking during Round 2", rich_help_panel="Advanced"),
     ] = 10,
     # Debug options
-    variant: Annotated[
-        str,
-        Option(
-            "--bb-variant",
-            help="Use different bitbirch variants, *only for debugging*.",
-            hidden=True,
-        ),
-    ] = "lean",
     monitor_rss: Annotated[
         bool,
         Option(
