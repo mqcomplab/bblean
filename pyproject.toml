@@ -86,4 +86,4 @@ python_version = "3.11"
 exclude = ['^ivf-[^/]*/']
 
 [tool.coverage.run]
-omit = ["*/_legacy/*", "*/tests/*", "setup.py"]
+omit = ["*/tests/*", "setup.py"]

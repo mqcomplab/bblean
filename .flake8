@@ -7,5 +7,4 @@ exclude =
     build,
     .eggs,
     bblean.egg-info,
-    bblean/_legacy/*.py,
     docs,

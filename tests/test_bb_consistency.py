@@ -8,14 +8,6 @@ import pytest
 
 import bblean._cpp_tree
 
-from bblean._legacy.bb_int64 import (  # type: ignore
-    BitBirch as BitBirchInt64,
-    set_merge as set_merge_int64,
-)
-from bblean._legacy.bb_uint8 import (  # type: ignore
-    BitBirch as BitBirchUint8,
-    set_merge as set_merge_uint8,
-)
 from bblean.bitbirch import BitBirch  # type: ignore
 from bblean.fingerprints import make_fake_fingerprints, unpack_fingerprints
 from bblean.merges import DiameterMerge, DiscardSubcluster
@@ -72,20 +64,6 @@ def test_random_fps_consistency() -> None:
     output = tree.get_cluster_mol_ids()
     assert output[:13] == ids_expect
 
-    # Check consistency with "legacy" bitbirchs (uint8 and int64)
-    set_merge_uint8("diameter")
-    tree = BitBirchUint8(threshold=0.65, branching_factor=50)
-    tree.fit(fps, n_features=2048, input_is_packed=False)
-    output = tree.get_cluster_mol_ids()
-    assert output[:13] == ids_expect
-
-    fps = fps.astype(np.int64)
-    set_merge_int64("diameter")
-    tree = BitBirchInt64(threshold=0.65, branching_factor=50)
-    tree.fit(fps, n_features=2048, input_is_packed=False)
-    output = tree.get_cluster_mol_ids()
-    assert output[:13] == ids_expect
-
 
 def test_random_fps_radius_consistency() -> None:
     fps = make_fake_fingerprints(
@@ -122,20 +100,6 @@ def test_random_fps_radius_consistency() -> None:
     output = tree.get_cluster_mol_ids()
     assert output[2:19] == ids_expect
 
-    # Check consistency with "legacy" bitbirchs (uint8 and int64)
-    set_merge_uint8("radius")
-    tree = BitBirchUint8(threshold=0.65, branching_factor=50)
-    tree.fit(fps, n_features=2048, input_is_packed=False)
-    output = tree.get_cluster_mol_ids()
-    assert output[2:19] == ids_expect
-
-    fps = fps.astype(np.int64)
-    set_merge_int64("radius")
-    tree = BitBirchInt64(threshold=0.65, branching_factor=50)
-    tree.fit(fps, n_features=2048, input_is_packed=False)
-    output = tree.get_cluster_mol_ids()
-    assert output[2:19] == ids_expect
-
 
 def test_random_fps_tolerance_consistency() -> None:
     fps = make_fake_fingerprints(
@@ -160,20 +124,6 @@ def test_random_fps_tolerance_consistency() -> None:
         threshold=0.65,
         tolerance=0.05,
     )
-    tree.fit(fps, n_features=2048, input_is_packed=False)
-    output = tree.get_cluster_mol_ids()
-    assert output[:4] == ids_expect
-
-    # Check consistency with "legacy" bitbirchs (uint8 and int64)
-    set_merge_uint8("tolerance-legacy", 0.05)
-    tree = BitBirchUint8(threshold=0.65, branching_factor=50)
-    tree.fit(fps, n_features=2048, input_is_packed=False)
-    output = tree.get_cluster_mol_ids()
-    assert output[:4] == ids_expect
-
-    fps = fps.astype(np.int64)
-    set_merge_int64("tolerance-legacy", 0.05)
-    tree = BitBirchInt64(threshold=0.65, branching_factor=50)
     tree.fit(fps, n_features=2048, input_is_packed=False)
     output = tree.get_cluster_mol_ids()
     assert output[:4] == ids_expect
