@@ -1,3 +1,4 @@
+import pytest
 import numpy as np
 
 from bblean.bitbirch import BitBirch
@@ -5,6 +6,9 @@ from bblean.fingerprints import make_fake_fingerprints, unpack_fingerprints
 from inline_snapshot import snapshot
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Global clustering is an experimental feature:UserWarning"
+)
 def test_random_fps_consistency() -> None:
     # TODO For some strange reason this test *is non deterministic*
     # The issue seems to be much workes in macOS and Windows than in linux, but

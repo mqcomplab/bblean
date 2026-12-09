@@ -306,7 +306,7 @@ class _FinalTreeMergingRound(_TreeMergingRound):
         save_centroids: bool,
         check_indices: bool = True,
         dump_to_files_and_discard_tree: bool = True,
-        compact_cluster_files: bool = False,
+        compact_cluster_files: bool = True,
         n_features: int | None = None,
     ) -> None:
         super().__init__(
@@ -438,7 +438,7 @@ def run_multiround_bitbirch(
     mp_context: tp.Any = None,
     save_tree: bool = False,
     save_centroids: bool = True,
-    compact_cluster_files: bool = False,
+    compact_cluster_files: bool = True,
     # Debug
     max_fps: int | None = None,
     verbose: bool = False,

@@ -1,4 +1,3 @@
-import pickle
 import numpy as np
 from pathlib import Path
 
@@ -7,6 +6,7 @@ from typer.testing import CliRunner
 
 from bblean.cli import app
 from bblean.fingerprints import make_fake_fingerprints
+from bblean.utils import load_cluster_members_from_dir
 
 
 def test_umap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -305,8 +305,7 @@ def test_multiround(tmp_path: Path) -> None:
             "--no-monitor-mem",
         ],
     )
-    with open(out_dir / "clusters.pkl", mode="rb") as f:
-        obj = pickle.load(f)
+    obj = load_cluster_members_from_dir(out_dir)
     assert result.exit_code == 0
     assert EXPECT_MULTIROUND_CLUSTERS == obj[: len(EXPECT_MULTIROUND_CLUSTERS)]
 
@@ -348,8 +347,7 @@ def test_run(tmp_path: Path) -> None:
             "--no-monitor-mem",
         ],
     )
-    with open(out_dir / "clusters.pkl", mode="rb") as f:
-        obj = pickle.load(f)
+    obj = load_cluster_members_from_dir(out_dir)
     assert result.exit_code == 0
     assert obj[:13] == ids_expect
 
@@ -514,6 +512,9 @@ def _write_fake_fps_and_smiles(dir: Path, num: int) -> None:
     (dir / "molecules.smi").write_text("".join(lines))
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Smiles won't be returned when searching index:UserWarning"
+)
 def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     import hashlib
     import json
@@ -547,7 +548,7 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     assert first_idx_dir.name == f"build-idx-{config_hash}"
     config = json.loads(config_bytes)
     assert config["has_smiles"] is False
-    assert config["search_routing_method"] == "coarse-summary-64"
+    assert config["search_routing_method"] == "sublinear-coarse-64"
     assert "total" in json.loads((first_idx_dir / "timings.json").read_text())
     assert not (first_idx_dir / "monitor-rss.csv").exists()
 
@@ -566,7 +567,7 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
             "--method",
             "kmeans",
             "--search-routing-method",
-            "coarse-cluster-medoid",
+            "medoid",
             "-s",
             str(in_dir / "molecules.smi"),
             "--monitor-mem-seconds",
@@ -581,6 +582,7 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     config = json.loads((second_idx_dir / "build-idx-config.json").read_text())
     assert config["has_smiles"] is True
     assert config["method"] == "kmeans"
+    assert config["search_routing_method"] == "coarse-cluster-medoid"
     assert not list(out_dir.glob("tmp*"))
 
     query_args = ["query-idx", "-s", "CCO", "-k", "2"]
@@ -669,6 +671,9 @@ def test_build_idx_and_query_idx(tmp_path: Path) -> None:
     assert "    has_smiles: True" in lines
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Smiles won't be returned when searching index:UserWarning"
+)
 def test_run_build_idx_is_timed(tmp_path: Path) -> None:
     import json
 
@@ -696,6 +701,9 @@ def test_run_build_idx_is_timed(tmp_path: Path) -> None:
     assert not (idx_dirs[0] / "timings.json").exists()
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Smiles won't be returned when searching index:UserWarning"
+)
 def test_multiround_build_idx_is_timed(tmp_path: Path) -> None:
     import json
 
