@@ -48,6 +48,7 @@
 r"""BitBirch 'Lean' class for fast, memory-efficient O(N) clustering"""
 from __future__ import annotations  # Stringize type annotations for no runtime overhead
 import itertools
+import operator
 import pickle
 import sys
 import typing_extensions as tpx
@@ -65,6 +66,7 @@ from numpy.typing import NDArray, DTypeLike
 from bblean._memory import _mmap_file_and_madvise_sequential, _ArrayMemPagesManager
 from bblean._cpp_tree import (
     _CppTree,
+    _check_batched_fit,
     _cpp_tree_supports_input,
     _cpp_tree_supports,
 )
@@ -74,7 +76,7 @@ from bblean.merges import (
     _BUILTIN_MERGES,
     DiscardSubcluster,
 )
-from bblean.utils import min_safe_uint, _env_var_is_on
+from bblean.utils import min_safe_uint, _env_var_is_on, _num_avail_cpus
 from bblean.fingerprints import (
     pack_fingerprints,
     _get_fingerprints_from_file_seq,
@@ -197,6 +199,19 @@ def set_merge(merge_criterion: str, tolerance: float = 0.05) -> None:
     _global_merge_accept = _get_merge_accept_fn(merge_criterion, tolerance)
     for bbirch in _BITBIRCH_INSTANCES:
         bbirch._merge_accept_fn = _global_merge_accept
+
+
+# A batch size or number of threads as an int: a positive integer, or None
+def _positive_int_or_none(value: tp.Any, name: str) -> int | None:
+    if value is None:
+        return None
+    try:
+        value = operator.index(value)
+    except TypeError:
+        raise ValueError(f"{name} must be a positive integer or None") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer or None")
+    return tp.cast(int, value)
 
 
 # Utility function to validate the n_features argument for packed inputs
@@ -824,6 +839,39 @@ class BitBirch:
     tolerance: float
         Penalty value for similarity threshold of the 'tolerance' merge criteria.
 
+    batch_size: int | None = None
+        If set, ``fit`` uses the multithreaded batched algorithm instead of inserting
+        fingerprints one by one: fingerprints are fitted in batches of
+        ``batch_size``, each batch in rounds against a snapshot of the tree.
+
+        The clusters depend on the batch size, and differ from those of serial
+        fits. They do not depend on ``num_threads``. To reproduce a clustering, use
+        the same batch size, threshold, branching factor and input order. 1024 to
+        4096 is a reasonable starting range. Compare the clusters with those of a
+        serial fit on a sample of your data before settling on a value.
+
+        Batched fits require the C++ extensions, the 'diameter' merge criterion,
+        ``branching_factor >= 3`` and an unfitted tree, and don't support weights.
+        They fit at most 2**31 - 1 fingerprints per call. Besides working a batch
+        at a time, the rules differ from those of serial fits: fingerprints of a
+        batch that chose the same subcluster can be merged into it together, nodes
+        are split by their exact least similar pair of subclusters, and two
+        fingerprints without on bits have similarity 1 instead of 0.
+
+        The fitted tree works like a serially fitted one. ``refine_inplace`` and
+        ``recluster_inplace`` always insert serially, with the serial rules, and so
+        do further calls to ``fit`` after setting ``batch_size = None``.
+
+    num_threads: int | None = None
+        Number of threads of batched fits (default: all available CPUs). Threads
+        that wait for work spin instead of sleeping, so a batched fit uses the CPU
+        time of ``num_threads`` cores for its whole duration. The rows that go to
+        the same leaf of the tree are handled by one thread, so data where most
+        fingerprints fall in a few clusters gains less from more threads. If the
+        process may use fewer CPUs than it can see (for example a container with
+        a CPU limit), set ``num_threads`` to that limit: more threads than that
+        make the fit many times slower.
+
     Notes
     -----
 
@@ -848,7 +896,11 @@ class BitBirch:
         branching_factor: int = 50,
         merge_criterion: str | MergeAcceptFunction | None = None,
         tolerance: float | None = None,
+        batch_size: int | None = None,
+        num_threads: int | None = None,
     ):
+        self.batch_size = _positive_int_or_none(batch_size, "batch_size")
+        self.num_threads = _positive_int_or_none(num_threads, "num_threads")
         # Criterion for merges
         self.threshold = threshold
         self.branching_factor = branching_factor
@@ -973,6 +1025,14 @@ class BitBirch:
     ) -> tpx.Self:
         r"""Build a BF Tree for the input data.
 
+        If ``batch_size`` is set, the whole input is fitted at once with the
+        multithreaded batched algorithm, which requires an unfitted tree (see the
+        class docstring). Other python threads can run during a batched fit, but
+        they must not use this object or modify ``X`` until it returns. A packed
+        2D array or a file of packed fingerprints is fitted in place. Unpacked
+        input and lists of rows are first copied into one packed array, so they
+        need that much extra memory.
+
         Parameters
         ----------
 
@@ -997,18 +1057,34 @@ class BitBirch:
         self
             Fitted estimator.
         """
+        # Serial fits release the memory of files while fitting (None: if the
+        # memory manager can), but not that of arrays
+        can_release: bool | None
         if isinstance(X, (Path, str)):
             X = _mmap_file_and_madvise_sequential(Path(X), max_fps=max_fps)
-            mmanager = _ArrayMemPagesManager.from_bb_input(X)
+            can_release = None
         else:
             X = X[:max_fps]
-            mmanager = _ArrayMemPagesManager.from_bb_input(X, can_release=False)
+            can_release = False
 
         n_features = _validate_n_features(X, input_is_packed, n_features)
         # Start a new tree the first time this function is called
         if self._only_has_leaves:
             raise ValueError("Internal nodes were released, call reset() before fit()")
         params = self._fit_params()
+        # Checked again here since the attributes can be set after construction
+        batch_size = _positive_int_or_none(self.batch_size, "batch_size")
+        if batch_size is not None:
+            return self._fit_batched(
+                X,
+                n_features,
+                input_is_packed,
+                reinsert_indices,
+                weights,
+                params,
+                batch_size,
+            )
+        mmanager = _ArrayMemPagesManager.from_bb_input(X, can_release=can_release)
         if self._tree is None:
             self._tree = _new_tree(
                 n_features,
@@ -1024,6 +1100,33 @@ class BitBirch:
             mmanager,
             params,
         )
+        return self
+
+    def _fit_batched(
+        self,
+        X: _Input,
+        n_features: int,
+        input_is_packed: bool,
+        reinsert_indices: tp.Iterable[int] | None,
+        weights: tp.Iterable[int] | None,
+        params: _FitParams,
+        batch_size: int,
+    ) -> tpx.Self:
+        num_threads = _positive_int_or_none(self.num_threads, "num_threads")
+        _check_batched_fit(X, input_is_packed, weights, params, self.num_fitted_fps)
+        # Always a new tree: self._tree can exist without fingerprints, after a fit
+        # of 0 fingerprints
+        tree = _CppTree(n_features)
+        tree.fit_batched(
+            X,
+            n_features,
+            input_is_packed,
+            reinsert_indices,
+            params,
+            batch_size,
+            _num_avail_cpus() if num_threads is None else num_threads,
+        )
+        self._tree = tree
         return self
 
     def _fit_buffers(
@@ -1511,6 +1614,10 @@ class BitBirch:
         ]
         if self.tolerance is not None:
             parts.append(f"tolerance={self.tolerance}")
+        if self.batch_size is not None:
+            parts.append(f"batch_size={self.batch_size}")
+        if self.num_threads is not None:
+            parts.append(f"num_threads={self.num_threads}")
         return f"{self.__class__.__name__}({', '.join(parts)})"
 
     def save(self, path: Path | str) -> None:
