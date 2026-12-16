@@ -1,8 +1,8 @@
-import pickle
 from pathlib import Path
 import numpy as np
 from bblean.multiround import run_multiround_bitbirch
 from bblean.fingerprints import make_fake_fingerprints
+from bblean.utils import load_cluster_members_from_dir
 
 
 def test_multiround_bitbirch_parallel(tmp_path: Path) -> None:
@@ -20,8 +20,7 @@ def test_multiround_bitbirch_parallel(tmp_path: Path) -> None:
         threshold=0.65,
         midsection_merge_criterion="tolerance-legacy",
     )
-    with open(out_dir / "clusters.pkl", mode="rb") as f:
-        clusters = pickle.load(f)
+    clusters = load_cluster_members_from_dir(out_dir)
     assert EXPECT_CLUSTERS == clusters[: len(EXPECT_CLUSTERS)]
 
 
@@ -40,8 +39,7 @@ def test_multiround_bitbirch(tmp_path: Path) -> None:
         threshold=0.65,
         midsection_merge_criterion="tolerance-legacy",
     )
-    with open(out_dir / "clusters.pkl", mode="rb") as f:
-        clusters = pickle.load(f)
+    clusters = load_cluster_members_from_dir(out_dir)
     assert EXPECT_CLUSTERS == clusters[: len(EXPECT_CLUSTERS)]
 
 
@@ -80,10 +78,8 @@ def test_multiround_bitbirch_unpacked_matches_packed(tmp_path: Path) -> None:
         refinement_before_midsection="full",
         split_largest_after_each_midsection_round=True,
     )
-    with open(out_packed / "clusters.pkl", mode="rb") as f:
-        clusters_packed = pickle.load(f)
-    with open(out_unpacked / "clusters.pkl", mode="rb") as f:
-        clusters_unpacked = pickle.load(f)
+    clusters_packed = load_cluster_members_from_dir(out_packed)
+    clusters_unpacked = load_cluster_members_from_dir(out_unpacked)
     assert clusters_unpacked == clusters_packed
 
 
