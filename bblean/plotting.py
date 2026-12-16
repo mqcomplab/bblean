@@ -20,7 +20,7 @@ from bblean.utils import (
     batched,
     _num_avail_cpus,
     _has_files_or_valid_symlinks,
-    _load_cluster_members,
+    load_cluster_members_from_dir,
 )
 from bblean.analysis import ClusterAnalysis, cluster_analysis
 from bblean._config import TSNE_SEED
@@ -554,7 +554,7 @@ def _dispatch_visualization(
     use_global: bool = False,
     warn_nan: bool = True,
 ) -> tuple[plt.Figure, tuple[plt.Axes, ...]]:
-    clusters = _load_cluster_members(clusters_path, use_global=use_global)
+    clusters = load_cluster_members_from_dir(clusters_path, use_global=use_global)
     clusters_dir = clusters_path if clusters_path.is_dir() else clusters_path.parent
     if fps_path is None:
         input_fps_path = clusters_dir / "input-fps"

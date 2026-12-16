@@ -585,9 +585,26 @@ struct CoarseClusterFilesConfig {
     bool compact_index;
     bool central_is_medoid;
     size_t summaries_per_coarse_cluster;
+    size_t fps_per_fine_summary;
     size_t summary_sample_size_factor;
     size_t summary_num_passes;
 };
+
+bool uses_summaries(const CoarseClusterFilesConfig& config) {
+    return config.summaries_per_coarse_cluster != 0 ||
+           config.fps_per_fine_summary != 0;
+}
+
+// Number of summaries of a unit with unit_size fps. Equivalent to
+// bblean.ivf._num_unit_summaries
+size_t num_unit_summaries(size_t unit_size,
+                          const CoarseClusterFilesConfig& config) {
+    if (config.fps_per_fine_summary != 0) {
+        return (unit_size + config.fps_per_fine_summary - 1) /
+               config.fps_per_fine_summary;
+    }
+    return std::min(unit_size, config.summaries_per_coarse_cluster);
+}
 
 // Index data of one coarse cluster. Only the fields used by the config are
 // filled
@@ -775,51 +792,66 @@ std::vector<int64_t> split_into_summaries(const uint8_t* fps, size_t n,
     return labels;
 }
 
-// Summaries of the n fps of a coarse cluster. Equivalent to
+// Summaries of the units of a coarse cluster, the fps of unit u are rows
+// unit_starts[u]:unit_starts[u + 1] of fps. Equivalent to
 // bblean.ivf._CoarseClusterSummariesWriter.write
-void calc_summaries(const uint8_t* fps, size_t n,
+void calc_summaries(const uint8_t* fps, const std::vector<size_t>& unit_starts,
                     const CoarseClusterFilesConfig& config,
                     CoarseClusterData& data) {
     const size_t n_bytes = config.n_bytes;
     const size_t num_bits = 8 * n_bytes;
-    const size_t num_summaries =
-        std::min(n, config.summaries_per_coarse_cluster);
-    if (num_summaries == 0) {
-        return;
+    size_t total_num_summaries = 0;
+    for (size_t u = 0; u + 1 < unit_starts.size(); ++u) {
+        total_num_summaries +=
+            num_unit_summaries(unit_starts[u + 1] - unit_starts[u], config);
     }
-    const std::vector<int64_t> labels = split_into_summaries(
-        fps, n, n_bytes, num_summaries, config.summary_sample_size_factor,
-        config.summary_num_passes);
-    const auto [counts, sizes] =
-        label_bit_counts(fps, n, n_bytes, labels.data(), num_summaries);
-    data.summary_bit_freqs.assign(num_bits * num_summaries, 0);
-    data.summary_sizes.assign(num_summaries, 0);
-    data.summary_mean_popcounts.assign(num_summaries, 0.0f);
-    for (size_t s = 0; s < num_summaries; ++s) {
-        if (sizes[s] == 0) {
+    data.summary_bit_freqs.assign(num_bits * total_num_summaries, 0);
+    data.summary_sizes.assign(total_num_summaries, 0);
+    data.summary_mean_popcounts.assign(total_num_summaries, 0.0f);
+    size_t first = 0;
+    for (size_t u = 0; u + 1 < unit_starts.size(); ++u) {
+        const size_t n = unit_starts[u + 1] - unit_starts[u];
+        const size_t num_summaries = num_unit_summaries(n, config);
+        if (num_summaries == 0) {
             continue;
         }
-        const uint64_t* summary_counts = counts.data() + s * num_bits;
-        uint64_t popcounts_sum = 0;
-        for (size_t p = 0; p < num_bits; ++p) {
-            popcounts_sum += summary_counts[p];
-            const double freq = static_cast<double>(summary_counts[p]) /
-                                static_cast<double>(sizes[s]);
-            // Rows are in np.unpackbits order, bit p is feature p ^ 7. The
-            // rounding of nearbyint is half to even, same as np.round
-            data.summary_bit_freqs[(p ^ 7) * num_summaries + s] =
-                static_cast<uint8_t>(std::nearbyint(freq * 255));
+        const uint8_t* unit_fps = fps + unit_starts[u] * n_bytes;
+        const std::vector<int64_t> labels = split_into_summaries(
+            unit_fps, n, n_bytes, num_summaries,
+            config.summary_sample_size_factor, config.summary_num_passes);
+        const auto [counts, sizes] = label_bit_counts(
+            unit_fps, n, n_bytes, labels.data(), num_summaries);
+        for (size_t s = 0; s < num_summaries; ++s) {
+            if (sizes[s] == 0) {
+                continue;
+            }
+            const uint64_t* summary_counts = counts.data() + s * num_bits;
+            uint64_t popcounts_sum = 0;
+            for (size_t p = 0; p < num_bits; ++p) {
+                popcounts_sum += summary_counts[p];
+                const double freq = static_cast<double>(summary_counts[p]) /
+                                    static_cast<double>(sizes[s]);
+                // Rows are in np.unpackbits order, bit p is feature p ^ 7. The
+                // rounding of nearbyint is half to even, same as np.round
+                data.summary_bit_freqs[(p ^ 7) * total_num_summaries + first +
+                                       s] =
+                    static_cast<uint8_t>(std::nearbyint(freq * 255));
+            }
+            data.summary_sizes[first + s] = sizes[s];
+            data.summary_mean_popcounts[first + s] =
+                static_cast<float>(static_cast<double>(popcounts_sum) /
+                                   static_cast<double>(sizes[s]));
         }
-        data.summary_sizes[s] = sizes[s];
-        data.summary_mean_popcounts[s] = static_cast<float>(
-            static_cast<double>(popcounts_sum) / static_cast<double>(sizes[s]));
+        first += num_summaries;
     }
 }
 
 // Reads the n fps of a coarse cluster (at rows idxs of fps) and calculates
-// its index data
+// its index data. unit_starts are the offsets of its units (only used by
+// summaries), from 0 to n
 CoarseClusterData process_coarse_cluster(const uint8_t* fps, size_t num_fps,
                                          const int64_t* idxs, size_t n,
+                                         const std::vector<size_t>& unit_starts,
                                          const CoarseClusterFilesConfig& config) {
     const size_t n_bytes = config.n_bytes;
     std::vector<uint8_t> coarse_fps(n * n_bytes);
@@ -834,9 +866,9 @@ CoarseClusterData process_coarse_cluster(const uint8_t* fps, size_t num_fps,
     if (config.compact_index) {
         encode_fps_as_gaps(coarse_fps.data(), n, n_bytes, data);
     }
-    if (config.summaries_per_coarse_cluster == 0 && config.central_is_medoid) {
+    if (!uses_summaries(config) && config.central_is_medoid) {
         data.central = isim_medoid(coarse_fps.data(), n, n_bytes);
-    } else if (config.summaries_per_coarse_cluster == 0) {
+    } else if (!uses_summaries(config)) {
         const std::vector<int64_t> labels(n, 0);
         const std::vector<uint64_t> counts =
             label_bit_counts(coarse_fps.data(), n, n_bytes, labels.data(), 1)
@@ -844,7 +876,7 @@ CoarseClusterData process_coarse_cluster(const uint8_t* fps, size_t num_fps,
         data.central = centroid_from_counts(counts.data(),
                                             static_cast<int64_t>(n), n_bytes);
     } else {
-        calc_summaries(coarse_fps.data(), n, config, data);
+        calc_summaries(coarse_fps.data(), unit_starts, config, data);
     }
     if (!config.compact_index) {
         data.fps = std::move(coarse_fps);
@@ -892,14 +924,18 @@ void parallel_for(size_t start, size_t end, size_t num_threads, F&& fn) {
 // bblean.ivf._py_write_coarse_cluster_files.
 //
 // The fps of coarse cluster j are fps[coarse_idxs[coarse_offsets[j]:
-// coarse_offsets[j + 1]]]. fps may be memory-mapped: the coarse clusters are
+// coarse_offsets[j + 1]]]. The units of the coarse clusters, which are split
+// into summaries, are given by unit_offsets (into coarse_idxs), which must
+// include all coarse_offsets. fps may be memory-mapped: the coarse clusters are
 // processed by num_io_threads threads at the same time, so the reads of
 // scattered rows of fps from disk are done concurrently
 void write_coarse_cluster_files(
     const fs::path& idx_dir, const CArrayForcecast<uint8_t>& fps,
     const CArrayForcecast<int64_t>& coarse_idxs,
     const CArrayForcecast<int64_t>& coarse_offsets, bool compact_index,
-    const std::string& coarse_central_kind, size_t summaries_per_coarse_cluster,
+    const std::string& coarse_central_kind,
+    const CArrayForcecast<int64_t>& unit_offsets,
+    size_t summaries_per_coarse_cluster, size_t fps_per_fine_summary,
     size_t summary_sample_size_factor, size_t summary_num_passes,
     size_t num_io_threads) {
     if (fps.ndim() != 2 || coarse_idxs.ndim() != 1) {
@@ -907,11 +943,14 @@ void write_coarse_cluster_files(
     }
     check_offsets(coarse_offsets, static_cast<size_t>(coarse_idxs.shape(0)),
                   "coarse_offsets");
+    check_offsets(unit_offsets, static_cast<size_t>(coarse_idxs.shape(0)),
+                  "unit_offsets");
     if (coarse_central_kind != "centroid" && coarse_central_kind != "medoid") {
         throw std::invalid_argument(
             "coarse_central_kind must be 'centroid' or 'medoid'");
     }
-    if (summaries_per_coarse_cluster != 0 && summary_sample_size_factor == 0) {
+    if ((summaries_per_coarse_cluster != 0 || fps_per_fine_summary != 0) &&
+        summary_sample_size_factor == 0) {
         throw std::invalid_argument("summary_sample_size_factor must be > 0");
     }
     if (num_io_threads == 0) {
@@ -922,6 +961,7 @@ void write_coarse_cluster_files(
         compact_index,
         coarse_central_kind == "medoid",
         summaries_per_coarse_cluster,
+        fps_per_fine_summary,
         summary_sample_size_factor,
         summary_num_passes};
     const size_t n_bytes = config.n_bytes;
@@ -932,6 +972,19 @@ void write_coarse_cluster_files(
     const uint8_t* fps_data = fps.data();
     const int64_t* idxs = coarse_idxs.data();
     const int64_t* offsets = coarse_offsets.data();
+    const int64_t* units = unit_offsets.data();
+    const size_t num_units = static_cast<size_t>(unit_offsets.shape(0)) - 1;
+    // Index of the first unit of each coarse cluster
+    std::vector<size_t> coarse_first_units(num_coarse_clusters + 1);
+    for (size_t j = 0; j <= num_coarse_clusters; ++j) {
+        coarse_first_units[j] = static_cast<size_t>(
+            std::lower_bound(units, units + num_units + 1, offsets[j]) - units);
+        if (coarse_first_units[j] > num_units ||
+            units[coarse_first_units[j]] != offsets[j]) {
+            throw std::runtime_error(
+                "unit_offsets must include all coarse_offsets");
+        }
+    }
 
     py::gil_scoped_release release;
     std::optional<NpyStreamWriter<uint8_t>> fps_writer;
@@ -954,16 +1007,19 @@ void write_coarse_cluster_files(
     std::optional<NpyStreamWriter<int64_t>> summary_sizes_writer;
     std::optional<NpyStreamWriter<float>> summary_mean_popcounts_writer;
     std::vector<int64_t> summary_offsets{0};
-    if (summaries_per_coarse_cluster == 0) {
+    if (!uses_summaries(config)) {
         centrals_writer.emplace(idx_dir / "global-cluster-centrals-packed.npy",
                                 std::vector<uint64_t>{n_bytes});
     } else {
         for (size_t j = 0; j < num_coarse_clusters; ++j) {
-            const size_t size = static_cast<size_t>(offsets[j + 1] - offsets[j]);
-            summary_offsets.push_back(
-                summary_offsets.back() +
-                static_cast<int64_t>(
-                    std::min(size, summaries_per_coarse_cluster)));
+            size_t num_summaries = 0;
+            for (size_t u = coarse_first_units[j];
+                 u < coarse_first_units[j + 1]; ++u) {
+                num_summaries += num_unit_summaries(
+                    static_cast<size_t>(units[u + 1] - units[u]), config);
+            }
+            summary_offsets.push_back(summary_offsets.back() +
+                                      static_cast<int64_t>(num_summaries));
         }
         bit_freqs_writer.emplace(
             idx_dir / "global-cluster-summary-bit-freqs.npy", num_bits,
@@ -981,9 +1037,15 @@ void write_coarse_cluster_files(
             std::min(batch_start + batch_size, num_coarse_clusters);
         std::vector<CoarseClusterData> batch(batch_end - batch_start);
         parallel_for(batch_start, batch_end, num_io_threads, [&](size_t j) {
+            std::vector<size_t> unit_starts;
+            for (size_t u = coarse_first_units[j];
+                 u <= coarse_first_units[j + 1]; ++u) {
+                unit_starts.push_back(static_cast<size_t>(units[u] - offsets[j]));
+            }
             batch[j - batch_start] = process_coarse_cluster(
                 fps_data, num_fps, idxs + offsets[j],
-                static_cast<size_t>(offsets[j + 1] - offsets[j]), config);
+                static_cast<size_t>(offsets[j + 1] - offsets[j]), unit_starts,
+                config);
         });
 
         for (const CoarseClusterData& data : batch) {
@@ -998,7 +1060,7 @@ void write_coarse_cluster_files(
             } else {
                 fps_writer->write(data.fps);
             }
-            if (summaries_per_coarse_cluster == 0) {
+            if (!uses_summaries(config)) {
                 centrals_writer->write(data.central);
             } else {
                 summary_sizes_writer->write(data.summary_sizes);
@@ -1006,7 +1068,7 @@ void write_coarse_cluster_files(
                     data.summary_mean_popcounts);
             }
         }
-        if (summaries_per_coarse_cluster != 0) {
+        if (uses_summaries(config)) {
             // The bit frequencies of the summaries of the batch, side by side
             const size_t first =
                 static_cast<size_t>(summary_offsets[batch_start]);
@@ -1038,7 +1100,7 @@ void write_coarse_cluster_files(
     } else {
         fps_writer->close();
     }
-    if (summaries_per_coarse_cluster == 0) {
+    if (!uses_summaries(config)) {
         centrals_writer->close();
     } else {
         bit_freqs_writer->close();
@@ -1077,8 +1139,9 @@ PYBIND11_MODULE(_cpp_ivf, m) {
           " index files",
           py::arg("idx_dir"), py::arg("fps"), py::arg("coarse_idxs"),
           py::arg("coarse_offsets"), py::arg("compact_index"),
-          py::arg("coarse_central_kind"),
+          py::arg("coarse_central_kind"), py::arg("unit_offsets"),
           py::arg("summaries_per_coarse_cluster"),
+          py::arg("fps_per_fine_summary"),
           py::arg("summary_sample_size_factor"), py::arg("summary_num_passes"),
           py::arg("num_io_threads"));
 }

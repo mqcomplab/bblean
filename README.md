@@ -122,20 +122,18 @@ An example usual workflow is as follows:
    generated array (or a directory with multiple `*.npy` files):
 
    ```bash
-   bb run ./packed-fps-uint8-508e53ef.npy
+   bb run ./packed-fps-uint8-508e53ef.npy --out-dir ./run-outputs
    ```
 
-   The outputs are stored in directory such as `bb_run_outputs/504e40ef/`, where
-   `504e40ef` is a unique identifier (use `--out-dir <dir>` for a different location).
-   Additional flags can be set to control the BitBIRCH `--branching`, `--threshold`,
+   The outputs are stored in the directory passed to `--out-dir`. Additional flags can be set to control the BitBIRCH `--branching`, `--threshold`,
    and merge criterion. Optionally, cluster refinement can be performed with `--refine-num 1`.
    `bb run --help ` for details.
 
-   To cluster in parallel mode, use `bb multiround ./file-or-dir` instead. If pointed to
+   To cluster in parallel mode, use
+   `bb multiround ./file-or-dir --out-dir ./multiround-outputs` instead. If pointed to
    a directory with multiple `*.npy` files, files will be clustered in parallel and
    sub-trees will be merged iteratively in intermediate rounds. For more information:
-   `bb multiround --help`. Outputs are written by default to
-   `bb_multiround_outputs/<unique-id>/`.
+   `bb multiround --help`.
 
 4. **Visualize the results**: You can plot a summary of the largest clusters with
    `bb plot-summary <output-path> --top 20` (largest 20 clusters). Passing the optional `--smiles <path-to-file.smi>` argument
@@ -148,14 +146,14 @@ An example usual workflow is as follows:
 
 ### Manually exploring clustering results
 
-Every run directory contains a raw `clusters.pkl` file with the molecule indices for each
-cluster, plus metadata in `*.json` files that captures the exact settings and
+Every run directory contains the saved clustering results, with the molecule indices for
+each cluster, plus metadata in `*.json` files that captures the exact settings and
 performance characteristics. A quick Python session is all you need to get started:
 
 ```python
-import pickle
+from bblean.utils import load_cluster_members_from_dir
 
-clusters = pickle.load(open("bb_run_outputs/504e40ef/clusters.pkl", "rb"))
+clusters = load_cluster_members_from_dir("./run-outputs")
 clusters[:2]
 # [[321, 323, 326, 328, 337, ..., 9988, 9989],
 #  [5914, 5915, 5916, 5917, 5918, ..., 9990, 9991, 9992, 9993]]
