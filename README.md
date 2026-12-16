@@ -25,6 +25,8 @@ If you find this software useful please cite the following articles:
     https://doi.org/10.1039/D5DD00030K
 - *BitBIRCH Clustering Refinement Strategies*:
     https://doi.org/10.1021/acs.jcim.5c00627
+- *Cluster-based inverted file index and Similarity-search* (preprint)
+    https://www.biorxiv.org/content/10.64898/2026.12.08.772400v1
 
 **NOTE**: BitBirch-Lean is currently beta software, expect minor breaking changes until
 we hit version 1.0
